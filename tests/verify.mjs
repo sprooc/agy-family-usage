@@ -587,6 +587,16 @@ async function runTests() {
     assert.equal(board.hour_of_day.Bob[1][1], 6500, 'Bob 01:00 tokens = 5000+400+1000+100');
     const bobBucket = board.series.buckets.find((b) => b.t === todayStart + 3600_000);
     assert.ok(bobBucket && bobBucket.members.Bob, 'Bob appears in the 01:00 hourly bucket');
+    // Models map to `agy usage` quota groups (server catalog), and buckets split member usage per group.
+    assert.equal(board.model_groups['gemini-5-ultra'], 'Gemini Models', 'A server-only new model is grouped too');
+    assert.equal(board.model_groups['claude-opus-5-5'], 'Claude and GPT models');
+    assert.ok(board.quota_group_names.includes('Claude and GPT models'));
+    for (const b of board.series.buckets) {
+      for (const [m, pair] of Object.entries(b.members)) {
+        const sum = Object.values(b.groups).reduce((a, g) => a + (g[m] ? g[m][1] : 0), 0);
+        assert.equal(sum, pair[1], 'Per-group member tokens add up to the member total');
+      }
+    }
     boardRes = await fetch(`${baseUrl}/api/board?range=30d&gran=1h`, {
       headers: { Authorization: `Bearer ${testToken}` },
     });
@@ -594,6 +604,21 @@ async function runTests() {
     assert.equal(board.gran, '1d', '1h is not allowed for 30d; server falls back to 1d');
     const todayBucket = board.series.buckets.find((b) => b.t === todayStart);
     assert.ok(todayBucket.members.Carol, 'Daily series includes legacy day-only reports');
+
+    // Custom range: only the chosen dates, reversed bounds are swapped, future end is clamped to today.
+    const yesterday = shanghaiDateFromMs(todayStart - 86400_000);
+    boardRes = await fetch(`${baseUrl}/api/board?from=${yesterday}&to=${yesterday}`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    assert.equal(board.range, 'custom');
+    assert.deepEqual([board.range_start, board.range_end, board.span_days, board.gran], [yesterday, yesterday, 1, '1h']);
+    assert.equal(board.series.buckets.length, 24, 'One day of hourly buckets');
+    boardRes = await fetch(`${baseUrl}/api/board?from=2099-01-01&to=${yesterday}`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    assert.deepEqual([board.range_start, board.range_end], [yesterday, shanghaiDateFromMs(todayStart)], 'Swapped and clamped to today');
 
     // -------------------------------------------------------------------------
     // Scenario 6: Batched uploads (chunked per request, hook-limited batches)
