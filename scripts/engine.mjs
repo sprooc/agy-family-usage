@@ -443,7 +443,9 @@ export async function scanAndRecordUsage(opts = {}) {
       if (!row.metadata) continue;
 
       const parsed = parseStepMetadata(row.metadata);
-      if (!parsed.usage) continue;
+      // The step's own attempt plus retried attempts with their own response ids (billed separately).
+      const attempts = [parsed.usage, ...parsed.retries].filter(Boolean);
+      if (!attempts.length) continue;
 
       const tsMs = parsed.timestampMs;
       if (!tsMs || tsMs < state.install_cutoff_ms) {
@@ -458,19 +460,15 @@ export async function scanAndRecordUsage(opts = {}) {
 
       const dateStr = shanghaiDateFromMs(tsMs);
       const hourStr = shanghaiHourFromMs(tsMs);
-      const modelKey = resolveModelKey(
-        parsed.usage.modelId,
-        parsed.usage.apiProvider,
-        state.models_cache,
-        labels
-      );
-
       if (!ledger.days[dateStr]) ledger.days[dateStr] = {};
       if (!ledger.hours[dateStr]) ledger.hours[dateStr] = {};
       if (!ledger.hours[dateStr][hourStr]) ledger.hours[dateStr][hourStr] = {};
-      for (const container of [ledger.days[dateStr], ledger.hours[dateStr][hourStr]]) {
-        if (!container[modelKey]) container[modelKey] = emptyStats();
-        addUsage(container[modelKey], parsed.usage, modelKey, state.models_cache);
+      for (const usage of attempts) {
+        const modelKey = resolveModelKey(usage.modelId, usage.apiProvider, state.models_cache, labels);
+        for (const container of [ledger.days[dateStr], ledger.hours[dateStr][hourStr]]) {
+          if (!container[modelKey]) container[modelKey] = emptyStats();
+          addUsage(container[modelKey], usage, modelKey, state.models_cache);
+        }
       }
 
       touchedDates.add(dateStr);

@@ -1,6 +1,7 @@
 /**
  * Minimal pure-JS Protobuf wire decoder for Antigravity `steps.metadata` blobs.
- * Extracts step timestamp (field 1 / 6 / 32) and ModelUsageStats (field 9).
+ * Extracts the step timestamp (field 8, when the step finished; else 1 / 6 / 32 / 7), ModelUsageStats
+ * (field 9) and retried attempts (field 28).
  */
 
 function readVarint(buf, offset) {
@@ -97,42 +98,15 @@ function parseTimestampMs(tsBytes) {
   return sec * 1000 + Math.floor(nanos / 1_000_000);
 }
 
-/**
- * Extracts timestamp (ms) and ModelUsageStats from a `steps.metadata` blob.
- * @param {Uint8Array|Buffer|null} metaBlob
- * @returns {{timestampMs: number|null, usage: {modelId: number, inputTokens: number, outputTokens: number, cacheReadTokens: number, thoughtTokens: number, apiProvider: number}|null}}
- */
-export function parseStepMetadata(metaBlob) {
-  if (!metaBlob || metaBlob.length === 0) {
-    return { timestampMs: null, usage: null };
-  }
-  const top = decodeWireFields(metaBlob);
-  if (!top) {
-    return { timestampMs: null, usage: null };
-  }
+function textField(fields, fieldNum) {
+  const e = fields.get(fieldNum)?.find((x) => x.wt === 2);
+  return e && e.val.length ? Buffer.from(e.val).toString('utf8') : '';
+}
 
-  let timestampMs = null;
-  for (const tsField of [1, 6, 32, 7, 8]) {
-    const entry = top.get(tsField)?.find((e) => e.wt === 2);
-    if (entry) {
-      const parsed = parseTimestampMs(entry.val);
-      if (parsed && parsed > 1_000_000_000_000) {
-        timestampMs = parsed;
-        break;
-      }
-    }
-  }
-
-  const usageEntry = top.get(9)?.find((e) => e.wt === 2);
-  if (!usageEntry) {
-    return { timestampMs, usage: null };
-  }
-
-  const uFields = decodeWireFields(usageEntry.val);
-  if (!uFields) {
-    return { timestampMs, usage: null };
-  }
-
+/** ModelUsageStats message -> usage, or null if it has no tokens and no model. */
+function parseUsageMessage(buf) {
+  const uFields = decodeWireFields(buf);
+  if (!uFields) return null;
   const getInt = (fn) => {
     const e = uFields.get(fn)?.find((x) => x.wt === 0);
     return e ? toSafeNum(e.val) : 0;
@@ -155,19 +129,64 @@ export function parseStepMetadata(metaBlob) {
 
   const hasAnyTokens =
     inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || thoughtTokens > 0;
-  if (!hasAnyTokens && modelId === 0) {
-    return { timestampMs, usage: null };
+  if (!hasAnyTokens && modelId === 0) return null;
+
+  // Response / provider-assigned / message ids identify one billed attempt.
+  const ids = [[11, 'response'], [12, 'provider'], [7, 'message']]
+    .map(([fn, kind]) => (textField(uFields, fn) ? `${kind}:${textField(uFields, fn)}` : ''))
+    .filter(Boolean);
+
+  return { modelId, inputTokens, outputTokens, cacheReadTokens, thoughtTokens, apiProvider, ids, hasAnyTokens };
+}
+
+const TOKEN_KEYS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'thoughtTokens'];
+
+/**
+ * Extracts timestamp (ms), the step's ModelUsageStats (field 9) and its retried attempts (field 28).
+ * Retries that share an id with the primary attempt or an earlier retry are the same billed
+ * attempt (Antigravity repeats the primary there), so they are merged by maximum, not added.
+ * @param {Uint8Array|Buffer|null} metaBlob
+ * @returns {{timestampMs: number|null, usage: object|null, retries: object[]}}
+ */
+export function parseStepMetadata(metaBlob) {
+  const none = { timestampMs: null, usage: null, retries: [] };
+  if (!metaBlob || metaBlob.length === 0) return none;
+  const top = decodeWireFields(metaBlob);
+  if (!top) return none;
+
+  let timestampMs = null;
+  for (const tsField of [8, 1, 6, 32, 7]) {
+    const entry = top.get(tsField)?.find((e) => e.wt === 2);
+    if (entry) {
+      const parsed = parseTimestampMs(entry.val);
+      if (parsed && parsed > 1_000_000_000_000) {
+        timestampMs = parsed;
+        break;
+      }
+    }
   }
 
-  return {
-    timestampMs,
-    usage: {
-      modelId,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      thoughtTokens,
-      apiProvider,
-    },
-  };
+  const usageEntry = top.get(9)?.find((e) => e.wt === 2);
+  const usage = usageEntry ? parseUsageMessage(usageEntry.val) : null;
+
+  const attempts = usage ? [usage] : [];
+  const retries = [];
+  for (const entry of top.get(28) || []) {
+    if (entry.wt !== 2) continue;
+    const retryFields = decodeWireFields(entry.val);
+    const retryUsageEntry = retryFields?.get(2)?.find((e) => e.wt === 2);
+    const retry = retryUsageEntry ? parseUsageMessage(retryUsageEntry.val) : null;
+    if (!retry || !retry.hasAnyTokens) continue;
+    const same = retry.ids.length ? attempts.find((a) => a.ids.some((id) => retry.ids.includes(id))) : null;
+    if (same) {
+      for (const k of TOKEN_KEYS) same[k] = Math.max(same[k], retry[k]);
+      continue;
+    }
+    // No id to tell it apart: only an exact copy of the primary is treated as the same attempt.
+    if (!retry.ids.length && usage && TOKEN_KEYS.every((k) => usage[k] === retry[k]) && usage.modelId === retry.modelId) continue;
+    attempts.push(retry);
+    retries.push(retry);
+  }
+
+  return { timestampMs, usage, retries };
 }

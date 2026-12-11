@@ -832,12 +832,17 @@ async function runTests() {
     insertGenMetadata(lblDb, 4, { enumId: 1540, label: 'Gemini 4 Carbon (High)' });
     lblStep(5, 1540, 500);
     lblStep(6, 1535, 50);
+    // A retried attempt that repeats the primary (same response id) is not added; one with its own id is.
+    insertStep(lblDb, 7, makeStepMetadataBlob({
+      timestampMs: lblTs, modelId: 1540, inputTokens: 100, outputTokens: 0, thoughtTokens: 0, responseId: 'resp-a',
+      retries: [{ responseId: 'resp-a' }, { responseId: 'resp-b', inputTokens: 30 }],
+    }));
     lblDb.close();
     lblScan = await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
-    assert.equal(lblScan.addedRows, 2, 'Migration runs once');
+    assert.equal(lblScan.addedRows, 3, 'Migration runs once');
     assert.equal(lblScan.state.cursors['antigravity-cli/labels.db'].gen_idx, 4);
     lblDay = loadLedger(lblDir).days[lblDate];
-    assert.equal(lblDay['gemini-4-carbon'].input_tokens, 500);
+    assert.equal(lblDay['gemini-4-carbon'].input_tokens, 630, 'Primary + distinct retry, mirror skipped');
     assert.equal(lblDay['gemini-4-neon'].input_tokens, 4050);
 
     // A conversation without its own label rows uses labels learned from the others.
@@ -845,7 +850,7 @@ async function runTests() {
     insertStep(lblDb2, 1, makeStepMetadataBlob({ timestampMs: lblTs, modelId: 1540, inputTokens: 70, outputTokens: 0, thoughtTokens: 0 }));
     lblDb2.close();
     await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
-    assert.equal(loadLedger(lblDir).days[lblDate]['gemini-4-carbon'].input_tokens, 570);
+    assert.equal(loadLedger(lblDir).days[lblDate]['gemini-4-carbon'].input_tokens, 700);
 
     // Names that v1.2 clients reported for the wrong enums are re-read on the server; newer ones are not.
     const legacyRow = { input_tokens: 1000, output_tokens: 0, cache_read_tokens: 0, thought_tokens: 0, estimated_usd: 0 };
