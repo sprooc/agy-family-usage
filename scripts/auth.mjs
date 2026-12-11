@@ -26,21 +26,65 @@ function isApiKeyMethod(method) {
   return m.includes('api_key') || m.includes('api-key') || m.includes('apikey');
 }
 
-function getDesktopStateVscdbPaths() {
-  const home = os.homedir();
+function getDesktopAppStoragePaths(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const candidates = [];
+  if (process.platform === 'darwin') {
+    candidates.push(path.join(home, 'Library', 'Application Support', 'Antigravity', 'app_storage.json'));
+  } else if (process.platform === 'win32') {
+    const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    candidates.push(path.join(appData, 'Antigravity', 'app_storage.json'));
+  } else {
+    const xdgConfig = env.XDG_CONFIG_HOME || path.join(home, '.config');
+    candidates.push(path.join(xdgConfig, 'Antigravity', 'app_storage.json'));
+  }
+  return candidates;
+}
+
+function getDesktopStateVscdbPaths(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || os.homedir();
   const candidates = [];
   if (process.platform === 'darwin') {
     candidates.push(
       path.join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb')
     );
   } else if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const appData = env.APPDATA || path.join(home, 'AppData', 'Roaming');
     candidates.push(path.join(appData, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'));
   } else {
-    const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+    const xdgConfig = env.XDG_CONFIG_HOME || path.join(home, '.config');
     candidates.push(path.join(xdgConfig, 'Antigravity', 'User', 'globalStorage', 'state.vscdb'));
   }
   return candidates;
+}
+
+function readCliLogAuth(cliLogPath) {
+  try {
+    if (!fs.existsSync(cliLogPath)) return null;
+    const stat = fs.statSync(cliLogPath);
+    const maxBytes = 128 * 1024;
+    const start = Math.max(0, stat.size - maxBytes);
+    const len = stat.size - start;
+    if (len <= 0) return null;
+    const fd = fs.openSync(cliLogPath, 'r');
+    let text = '';
+    try {
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, start);
+      text = buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    const matches = [...text.matchAll(/applyAuthResult:\s*email=([^\s,]+)(?:,\s*authMethod=([^\s,]+))?/g)];
+    if (!matches.length) return null;
+    const last = matches[matches.length - 1];
+    const email = (last[1] || '').trim();
+    const authMethod = (last[2] || '').trim();
+    if (!email || !email.includes('@')) return null;
+    return { email, authMethod };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -131,9 +175,49 @@ export async function resolveClientAuth(geminiRoot, clientDirName, opts = {}) {
     }
   }
 
-  // 4. Fallback for Antigravity Desktop / IDE when OAuth is stored in Electron state.vscdb
+  // 4. Fallback for `agy` CLI when OAuth tokens are stored in OS keyring (email logged in cli.log)
+  if (clientDirName === 'antigravity-cli') {
+    const cliLogAuth = readCliLogAuth(path.join(clientDir, 'cli.log'));
+    if (cliLogAuth) {
+      if (isApiKeyMethod(cliLogAuth.authMethod)) {
+        return {
+          client: clientDirName,
+          email: null,
+          authMode: cliLogAuth.authMethod,
+          isOAuth: false,
+          isApiKey: true,
+        };
+      }
+      return {
+        client: clientDirName,
+        email: cliLogAuth.email,
+        authMode: cliLogAuth.authMethod || methodId || 'cli_oauth',
+        isOAuth: true,
+        isApiKey: false,
+      };
+    }
+  }
+
+  // 5. Fallback for Antigravity Desktop 2.0 (app_storage.json) and IDE (state.vscdb)
   if (clientDirName === 'antigravity' || clientDirName === 'antigravity-ide') {
-    for (const vscdbPath of getDesktopStateVscdbPaths()) {
+    for (const appStoragePath of getDesktopAppStoragePaths(env)) {
+      const appStorage = readJsonSafe(appStoragePath);
+      const email =
+        typeof appStorage?.['agy.onboarding.lastLoginUsername'] === 'string'
+          ? appStorage['agy.onboarding.lastLoginUsername'].trim()
+          : '';
+      if (email && email.includes('@')) {
+        return {
+          client: clientDirName,
+          email,
+          authMode: methodId || 'desktop_oauth',
+          isOAuth: true,
+          isApiKey: false,
+        };
+      }
+    }
+
+    for (const vscdbPath of getDesktopStateVscdbPaths(env)) {
       if (!fs.existsSync(vscdbPath)) continue;
       const raw = await readVscdbKey(vscdbPath, 'antigravityAuthStatus');
       if (!raw) continue;

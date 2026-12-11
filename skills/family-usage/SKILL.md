@@ -9,7 +9,7 @@ description: >-
 
 # Family Usage Tracker (`/family-usage`)
 
-Use [manage.mjs](../../scripts/manage.mjs) to run subcommands requested by the user. Always locate `manage.mjs` relative to this skill's plugin directory (two levels up from `SKILL.md`, in `scripts/manage.mjs`) and execute it with `node`.
+Use [manage.mjs](../../scripts/manage.mjs) to run subcommands requested by the user. Always locate `manage.mjs` relative to this skill's plugin directory (two levels up from `SKILL.md`, in `scripts/manage.mjs`) and execute it with `node` (if `node` is not on `PATH`, use Antigravity Desktop's built-in Node wrapper instead: `%APPDATA%\Antigravity\bin\agy-node.cmd` on Windows, `~/Library/Application Support/Antigravity/bin/agy-node` on macOS, or `~/.config/Antigravity/bin/agy-node` on Linux).
 
 ## Supported Subcommands
 

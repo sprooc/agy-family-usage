@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node scripts/on-stop.mjs",
+        "command": "node scripts/on-stop.mjs || \"%APPDATA%\\Antigravity\\bin\\agy-node.cmd\" scripts/on-stop.mjs || \"$HOME/Library/Application Support/Antigravity/bin/agy-node\" scripts/on-stop.mjs || \"$HOME/.config/Antigravity/bin/agy-node\" scripts/on-stop.mjs || echo {}",
         "timeout": 10
       }
     ]
