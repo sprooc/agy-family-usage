@@ -35,7 +35,10 @@ const NOT_FOUND_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const HTTP_TIMEOUT_MS = 5000;
 const CHILD_ENV_FLAG = 'AGY_FAMILY_QUOTA_CHILD';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// The CLI entry that runs `collect-quota`: scripts/cli.mjs from source. In the release bundle
+// (bin/agy-family-usage.mjs) every module is inlined into one file, so that file is the CLI itself.
+const SELF_PATH = fileURLToPath(import.meta.url);
+const CLI_ENTRY = path.basename(SELF_PATH) === 'quota.mjs' ? path.join(path.dirname(SELF_PATH), 'cli.mjs') : SELF_PATH;
 
 function quotaStatePath(storageDir) {
   return path.join(storageDir, 'quota_state.json');
@@ -340,7 +343,7 @@ export function maybeSpawnQuotaCollector(opts = {}) {
 
   // Claim the slot before spawning so concurrent hooks don't start duplicates.
   saveQuotaState(storageDir, { last_attempt_ms: nowMs, last_result: 'spawned' });
-  const child = spawn(process.execPath, [path.join(__dirname, 'collect-quota.mjs')], {
+  const child = spawn(process.execPath, [CLI_ENTRY, 'collect-quota'], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
@@ -348,4 +351,11 @@ export function maybeSpawnQuotaCollector(opts = {}) {
   });
   child.unref();
   return true;
+}
+
+/** Entry for the detached collector process: never prints anything and always exits 0. */
+export function runCollector() {
+  return collectAndReportQuota()
+    .catch(() => {})
+    .finally(() => process.exit(0));
 }

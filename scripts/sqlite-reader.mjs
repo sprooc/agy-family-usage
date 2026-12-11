@@ -1,17 +1,51 @@
 /**
- * Cross-platform zero-dependency SQLite reader.
- * Uses built-in `node:sqlite` (Node >= 22.5) and falls back to `python3` sqlite3
- * when executed under older Node versions.
+ * Cross-platform zero-dependency read-only SQLite access.
+ * Uses built-in `node:sqlite` (Node >= 22.5, including Antigravity's bundled `agy-node`) and
+ * falls back to the `python3` sqlite3 module on older Node versions.
  */
 
 import { execFileSync } from 'node:child_process';
 
-let sqliteModPromise = null;
-async function getNodeSqlite() {
-  if (!sqliteModPromise) {
-    sqliteModPromise = import('node:sqlite').catch(() => null);
+let driverPromise = null;
+/** @returns {Promise<((dbPath: string) => {all: Function, get: Function, close: Function}) | null>} */
+function getDriver() {
+  if (!driverPromise) {
+    driverPromise = import('node:sqlite')
+      .then((mod) => {
+        if (mod?.DatabaseSync) {
+          return (dbPath) => {
+            const db = new mod.DatabaseSync(dbPath, { readOnly: true });
+            return {
+              all: (sql, ...args) => db.prepare(sql).all(...args),
+              get: (sql, ...args) => db.prepare(sql).get(...args),
+              close: () => db.close(),
+            };
+          };
+        }
+        return null;
+      })
+      .catch(() => null);
   }
-  return sqliteModPromise;
+  return driverPromise;
+}
+
+/** Runs `fn(db)` on a read-only connection; returns `fallback` on any SQLite error. */
+async function withDb(dbPath, fn, fallback) {
+  const open = await getDriver();
+  if (!open) return undefined;
+  let db = null;
+  try {
+    db = open(dbPath);
+    return fn(db);
+  } catch {
+    return fallback;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
 }
 
 /**
@@ -21,30 +55,20 @@ async function getNodeSqlite() {
  * @returns {Promise<Array<{rowid:number, idx:number, step_type:number, metadata:Buffer|null}>>}
  */
 export async function readStepsAfterRowid(dbPath, afterRowid) {
-  const sqlite = await getNodeSqlite();
-  if (sqlite?.DatabaseSync) {
-    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const stmt = db.prepare(
-        'SELECT rowid AS _rowid, idx, step_type, metadata FROM steps WHERE rowid > ? ORDER BY rowid ASC'
-      );
-      const rows = stmt.all(afterRowid);
-      return rows.map((r) => ({
-        rowid: Number(r._rowid),
-        idx: Number(r.idx),
-        step_type: Number(r.step_type),
-        metadata: r.metadata ? Buffer.from(r.metadata) : null,
-      }));
-    } catch {
-      return [];
-    } finally {
-      try {
-        db.close();
-      } catch {
-        // ignore close error
-      }
-    }
-  }
+  const viaDriver = await withDb(
+    dbPath,
+    (db) =>
+      db
+        .all('SELECT rowid AS _rowid, idx, step_type, metadata FROM steps WHERE rowid > ? ORDER BY rowid ASC', afterRowid)
+        .map((r) => ({
+          rowid: Number(r._rowid),
+          idx: Number(r.idx),
+          step_type: Number(r.step_type),
+          metadata: r.metadata ? Buffer.from(r.metadata) : null,
+        })),
+    []
+  );
+  if (viaDriver !== undefined) return viaDriver;
 
   // Fallback for Node < 22.5 using Python 3 standard library sqlite3
   const pyCode = `
@@ -89,22 +113,12 @@ print(json.dumps(rows))
  * @returns {Promise<number>}
  */
 export async function readMaxStepRowid(dbPath) {
-  const sqlite = await getNodeSqlite();
-  if (sqlite?.DatabaseSync) {
-    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const row = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS max_id FROM steps').get();
-      return Number(row?.max_id || 0);
-    } catch {
-      return 0;
-    } finally {
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
+  const viaDriver = await withDb(
+    dbPath,
+    (db) => Number(db.get('SELECT COALESCE(MAX(rowid), 0) AS max_id FROM steps')?.max_id || 0),
+    0
+  );
+  if (viaDriver !== undefined) return viaDriver;
 
   const pyCode = `
 import sqlite3, sys
@@ -134,22 +148,17 @@ finally:
  * @returns {Promise<string|null>}
  */
 export async function readVscdbKey(vscdbPath, key) {
-  const sqlite = await getNodeSqlite();
-  if (sqlite?.DatabaseSync) {
-    const db = new sqlite.DatabaseSync(vscdbPath, { readOnly: true });
-    try {
-      const row = db.prepare('SELECT value FROM ItemTable WHERE key = ? LIMIT 1').get(key);
-      return row?.value != null ? String(row.value) : null;
-    } catch {
-      return null;
-    } finally {
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
+  const viaDriver = await withDb(
+    vscdbPath,
+    (db) => {
+      const row = db.get('SELECT value FROM ItemTable WHERE key = ? LIMIT 1', key);
+      if (row?.value == null) return null;
+      // ItemTable values may come back as BLOBs (Uint8Array) depending on how they were written.
+      return row.value instanceof Uint8Array ? Buffer.from(row.value).toString('utf8') : String(row.value);
+    },
+    null
+  );
+  if (viaDriver !== undefined) return viaDriver;
 
   const pyCode = `
 import sqlite3, sys
