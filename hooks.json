@@ -1,0 +1,11 @@
+{
+  "agy-family-usage": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node scripts/on-stop.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

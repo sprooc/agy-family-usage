@@ -1,0 +1,111 @@
+# agy-family-usage
+
+[English](README.md) | 简体中文
+
+面向 Google AI Ultra 家庭组拼车的用量统计插件，注重隐私保护。支持 **Antigravity 桌面端**、**Antigravity IDE** 与 **`agy` CLI**，可在 macOS / Windows / Linux 上运行，用量数据上报到群主自建的排行榜服务。
+
+## 功能
+
+- **零依赖、跨平台**：只用 Node.js 原生 ESM（`.mjs`），不需要编译，也不依赖任何 npm 包。
+- **只统计安装之后的用量**：首次运行时写入 `install_cutoff_ms`（安装当天北京时间 00:00），之后永不重置。安装前的历史记录一律不计。
+- **行级游标与离线补报**：插件为每个会话 `.db` 记录 `last_rowid`。中途停用几天也没关系，重新启用后，缺失的记录会按**实际发生的日期和小时**补记，再分批上报。
+- **小时级明细**（v1.1）：每天的用量还会按小时拆分，用于看板的 1 小时 / 5 小时图表和分时段统计。
+- **周额度 / 5 小时额度快照**（v1.1，**默认关闭**）：后台独立进程最多每 15 分钟执行一次只读命令 `agy usage --json`（不调用模型、不消耗 Token）。只有确认 CLI 实际登录的账号就是家庭组账号，快照才会上传。额度是整个家庭组共享的，**只需要一位成员开启**，见下文「额度快照」。
+- **多账号隔离**：各客户端当前登录的 Google 邮箱**只在本地**与 `init` 识别出的家庭组账号比对，私人账号以及 `GEMINI_API_KEY` / `GOOGLE_API_KEY` 模式的用量都不会计入。如果停用插件期间用过私人账号，可以用 `skip-offline` 跳过这部分积压记录。
+- **多设备合并**：`device_hash` 取主机名 + 系统平台的 SHA-256 前 8 位，看板会把同一名称下所有设备的用量相加，所以每台设备要登录同一个家庭组账号（或使用相同的 `--name`）。
+- **不阻塞 IDE / CLI**：Stop 钩子无论如何都以退出码 `0` 结束并输出 `{}`，HTTP 请求超时不超过 2.5 秒。上报默认每 3 分钟最多一次；新增用量超过 $0.50 或有往日数据待上报时会立即上报。
+
+## 安装
+
+### 1. 安装插件
+
+```bash
+agy plugin install https://github.com/sprooc/agy-family-usage
+# 或从本地目录安装
+agy plugin install /path/to/agy-family-usage
+```
+
+### 2. 初始化配置
+
+先用家庭组的 Google 账号登录 agy / Antigravity。然后在对话中输入 `/family-usage` 让 Agent 帮你配置，或者在插件目录下运行：
+
+```bash
+node scripts/manage.mjs init --url "https://<看板域名>/agy-board" --token "群共享口令"
+```
+
+看板地址和口令向搭建看板的群主索取。
+
+`init` 会读取当前登录的账号，作为家庭组账号，不需要填写邮箱或昵称。看板上显示邮箱 `@` 前面的部分，完整邮箱只保存在本机。
+
+可选参数：
+
+- `--name <显示名>`：在看板上显示别的名字
+- `--account <序号>`：agy 和 Antigravity 登录了不同账号时，`init` 会列出所有账号，用序号选出家庭组账号
+- `--quota on|off`：额度快照，默认关闭
+- `--agy-bin <路径>`：`agy` 不在 `PATH` 中时指定路径
+
+### 3. 常用命令（可通过 `/family-usage` 调用，也可以直接在命令行运行）
+
+| 命令 | 作用 |
+|---|---|
+| `node scripts/manage.mjs status` | 查看配置、安装起点、待上报日期和额度采集状态 |
+| `node scripts/manage.mjs sync` | 立即扫描，并上报所有待上报的日期 |
+| `node scripts/manage.mjs quota` | 立即采集并上报一次额度快照 |
+| `node scripts/manage.mjs board` | 在终端查看今日和近 7 天排行 |
+| `node scripts/manage.mjs audit` | 查看识别到的账号、本地账本和最近上传的数据 |
+| `node scripts/manage.mjs skip-offline` | 将游标快进到最新位置，积压记录不计入账本 |
+
+### 4. 额度快照（需手动开启）
+
+额度快照默认关闭。周额度和 5 小时额度是整个家庭组共享的，只需要**一位**成员上报。由这位成员编辑 `~/.gemini/agy-family-usage/config.json`（Windows 为 `%USERPROFILE%\.gemini\agy-family-usage\config.json`），加入或修改：
+
+```json
+{
+  "QUOTA_TRACKING": true
+}
+```
+
+其他字段保持不变。也可以用 `init --quota on` 达到同样效果。改完后运行一次 `node scripts/manage.mjs quota` 确认能正常上报，之后由 Stop 钩子在后台自动采集。
+
+负责上报的成员，其 `agy` CLI 必须登录家庭组账号。是否开启额度快照不影响用量统计。
+
+## 隐私承诺
+
+**绝不上传：**
+
+- 对话内容、Prompt、工具参数或代码
+- 工作区路径、项目名、文件名
+- `conversation_id` / `session_id`
+- 完整的 Google 邮箱、任何 OAuth 令牌或 API Key（看板名称是 `--name` 指定的名字，或邮箱 `@` 前面的部分）
+
+所有状态都保存在本地 `~/.gemini/agy-family-usage/` 目录。你随时可以核对实际上传的内容：
+
+- `last_uploaded_payload.json`：最近一次用量上报
+- `last_uploaded_quota.json`：最近一次额度快照
+- 或运行 `node scripts/manage.mjs audit`
+
+上报 JSON 的格式示例见 [README.md](README.md#example-usage-report)。
+
+## Web 看板
+
+地址为群主部署的 `https://<看板域名>/agy-board/`，首次打开时输入群共享口令即可。看板包括：
+
+- 今天 / 近 7 天 / 近 30 天的时间范围切换，以及金额 / Token 两种统计口径
+- 「用量与周剩余额度」组合图：
+  - 上方折线是全组共享的周剩余额度（来自开启额度快照的成员；如果有多人上报，取平均值）
+  - 下方是按成员或按模型分层堆叠的用量柱状图
+  - 时间粒度可选 1 小时 / 5 小时 / 1 天，并且可以切换为表格视图
+- 排行榜：Token 明细、各模型占比、设备数和最近同步时间
+- 额度状态：周额度与 5 小时额度剩余，以及距离重置的时间
+- 分时段统计：凌晨 / 上午 / 下午 / 晚上四个时段的用量，以及成员 × 24 小时热力图
+- 中英文界面一键切换
+
+## 新模型
+
+模型名称和单价由服务端的 `models_catalog.json` 维护，修改后自动生效。新模型发布时只需更新这个文件，不需要更新插件。
+
+## 测试
+
+```bash
+node tests/verify.mjs   # 需要 Python 3，以及放在本仓库同级目录下的看板服务端代码
+```

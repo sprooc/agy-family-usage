@@ -1,0 +1,811 @@
+#!/usr/bin/env node
+/**
+ * End-to-end verification suite for agy-family-usage & agy-family-usage-server.
+ * Covers the 5 core scenarios plus hourly buckets, batched uploads, quota snapshots
+ * (fake `agy` CLI), board series/time-of-day aggregation, Stop-hook contract,
+ * privacy audit, and server-only model catalog hot-reloading.
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  MAX_DATES_PER_REQUEST,
+  buildReportPayload,
+  loadConfig,
+  loadLedger,
+  loadOrInitState,
+  saveConfig,
+  scanAndRecordUsage,
+  shanghaiDateFromMs,
+  shanghaiDayStartMs,
+  skipOfflineCursors,
+  syncDirtyDates,
+} from '../scripts/engine.mjs';
+import {
+  collectAndReportQuota,
+  loadQuotaState,
+  maybeSpawnQuotaCollector,
+  parseQuotaOutput,
+} from '../scripts/quota.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const SERVER_DIR = path.resolve(PLUGIN_ROOT, '..', 'agy-family-usage-server');
+
+// Minimal Protobuf encoder to synthesize realistic `steps.metadata` blobs
+function encodeVarint(num) {
+  let n = BigInt(num);
+  const bytes = [];
+  while (n >= 0x80n) {
+    bytes.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  bytes.push(Number(n));
+  return Buffer.from(bytes);
+}
+
+function encodeFieldVarint(fieldNum, val) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(val)]);
+}
+
+function encodeFieldBytes(fieldNum, buf) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(buf.length), buf]);
+}
+
+function makeStepMetadataBlob({
+  timestampMs,
+  modelId = 1525,
+  inputTokens = 1000,
+  outputTokens = 200,
+  cacheReadTokens = 0,
+  thoughtTokens = 100,
+  apiProvider = 24,
+}) {
+  const sec = Math.floor(timestampMs / 1000);
+  const nanos = (timestampMs % 1000) * 1_000_000;
+  const tsMsg = Buffer.concat([encodeFieldVarint(1, sec), encodeFieldVarint(2, nanos)]);
+  const totalOut = outputTokens + thoughtTokens;
+  const usageParts = [
+    encodeFieldVarint(1, modelId),
+    encodeFieldVarint(2, inputTokens),
+    encodeFieldVarint(3, totalOut),
+  ];
+  if (cacheReadTokens > 0) usageParts.push(encodeFieldVarint(5, cacheReadTokens));
+  usageParts.push(encodeFieldVarint(6, apiProvider));
+  if (thoughtTokens > 0) usageParts.push(encodeFieldVarint(9, thoughtTokens));
+  usageParts.push(encodeFieldVarint(10, outputTokens));
+
+  const usageMsg = Buffer.concat(usageParts);
+  return Buffer.concat([
+    encodeFieldBytes(1, tsMsg),
+    encodeFieldBytes(9, usageMsg),
+    encodeFieldVarint(11, modelId),
+  ]);
+}
+
+function createConvDb(dbPath) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS steps (
+      idx INTEGER,
+      step_type INTEGER NOT NULL DEFAULT 0,
+      status INTEGER NOT NULL DEFAULT 0,
+      metadata BLOB,
+      PRIMARY KEY (idx)
+    );
+  `);
+  return db;
+}
+
+function insertStep(db, idx, metaBlob) {
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)').run(
+    idx,
+    metaBlob
+  );
+  // Touch mtime slightly so filesystem snapshots detect updates even inside fast tests
+}
+
+function setOAuthUser(geminiRoot, clientDir, email, methodId = 'oauth-personal', authMethod = 'consumer') {
+  const cdir = path.join(geminiRoot, clientDir);
+  fs.mkdirSync(path.join(cdir, 'cache'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cdir, 'cache', 'acp-auth-state.json'),
+    JSON.stringify({ methodId })
+  );
+  const tokenFile =
+    clientDir === 'antigravity-cli'
+      ? path.join(cdir, 'antigravity-oauth-token')
+      : path.join(geminiRoot, 'jetski-standalone-oauth-token');
+  if (email) {
+    fs.writeFileSync(
+      tokenFile,
+      JSON.stringify({ token: 'fake-never-read-secret', auth_method: authMethod, id_token_email: email })
+    );
+  } else if (fs.existsSync(tokenFile)) {
+    fs.unlinkSync(tokenFile);
+  }
+}
+
+// Fake `agy` CLI: logs the "active" account like the real CLI and prints
+// `/usage` JSON in the `--print --output-format json` shape.
+function writeFakeAgy(dir) {
+  const file = path.join(dir, 'fake-agy.mjs');
+  fs.writeFileSync(
+    file,
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+const logIdx = args.indexOf('--log-file');
+const email = process.env.FAKE_AGY_EMAIL || '';
+if (logIdx >= 0) fs.writeFileSync(args[logIdx + 1], 'I1210 server_oauth.go:221] applyAuthResult: email=' + email + ', authMethod=consumer, quotaProject=\\n');
+if (args.includes('usage')) { process.stderr.write('unsupported'); process.exit(2); }
+const reset = new Date(Date.now() + 3 * 86400000).toISOString();
+console.log(JSON.stringify({ status: 'SUCCESS', num_turns: 0, command: { data: { groups: [
+  { name: 'Gemini Models', buckets: [
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: Number(process.env.FAKE_AGY_FRACTION || 0.8), reset_time: reset },
+    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.5, reset_time: reset } ] },
+  { name: 'Claude and GPT models', buckets: [
+    { id: '3p-weekly', window: 'weekly', reset_time: reset },
+    { id: '3p-5h', window: '5h' } ] } ] } } }));
+`
+  );
+  return file;
+}
+
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForServer(url) {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const res = await fetch(`${url}/healthz`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('Test server failed to start');
+}
+
+async function runTests() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-family-test-'));
+  const geminiRoot = path.join(tmpRoot, 'gemini');
+  const storageDir = path.join(geminiRoot, 'agy-family-usage');
+  const serverDataDir = path.join(tmpRoot, 'server');
+  fs.mkdirSync(serverDataDir, { recursive: true });
+
+  const testPort = await getFreePort();
+  const testToken = 'test-shared-secret-token-123';
+  const catalogCopy = path.join(serverDataDir, 'models_catalog.json');
+  fs.copyFileSync(path.join(SERVER_DIR, 'models_catalog.json'), catalogCopy);
+
+  const serverProc = spawn(
+    process.platform === 'win32' ? 'python' : 'python3',
+    [path.join(SERVER_DIR, 'server.py')],
+    {
+      env: {
+        ...process.env,
+        BOARD_BIND_HOST: '127.0.0.1',
+        BOARD_PORT: String(testPort),
+        BOARD_DB_PATH: path.join(serverDataDir, 'board.db'),
+        BOARD_MODELS_PATH: catalogCopy,
+        BOARD_INDEX_PATH: path.join(SERVER_DIR, 'index.html'),
+        BOARD_SHARED_TOKEN: testToken,
+        BOARD_BASE_PATH: '/agy-board',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+
+  const baseUrl = `http://127.0.0.1:${testPort}/agy-board`;
+  try {
+    await waitForServer(baseUrl);
+
+    const nowMs = Date.now();
+    const todayStart = shanghaiDayStartMs(nowMs);
+    const todayStr = shanghaiDateFromMs(nowMs);
+    const yesterdayMs = todayStart - 6 * 3600 * 1000; // yesterday 18:00 Shanghai
+    const yesterdayStr = shanghaiDateFromMs(yesterdayMs);
+    const twoDaysAgoMs = todayStart - 30 * 3600 * 1000; // 2 days ago
+
+    // -------------------------------------------------------------------------
+    // Scenario 1: Install Cutoff (pre-install records must be permanently skipped)
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 1: Install cutoff clipping...');
+    saveConfig(
+      {
+        MEMBER_NICKNAME: 'Alice',
+        FAMILY_GOOGLE_EMAIL: 'family.alice@gmail.com',
+        BOARD_API_URL: baseUrl,
+        BOARD_SHARED_TOKEN: testToken,
+      },
+      storageDir
+    );
+    const initialState = loadOrInitState(storageDir, nowMs);
+    assert.equal(initialState.install_cutoff_ms, todayStart);
+
+    setOAuthUser(geminiRoot, 'antigravity-cli', 'Family.Alice@gmail.com');
+    const cliDbPath = path.join(geminiRoot, 'antigravity-cli', 'conversations', 'conv-1.db');
+    const cliDb = createConvDb(cliDbPath);
+    // Row 1: BEFORE install_cutoff_ms (must be skipped!)
+    insertStep(
+      cliDb,
+      1,
+      makeStepMetadataBlob({
+        timestampMs: todayStart - 60_000,
+        modelId: 1525,
+        inputTokens: 99999,
+        outputTokens: 9999,
+      })
+    );
+    // Row 2: AFTER install_cutoff_ms (must be recorded!)
+    insertStep(
+      cliDb,
+      2,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 60_000,
+        modelId: 1525,
+        inputTokens: 10000,
+        outputTokens: 500,
+        cacheReadTokens: 2000,
+        thoughtTokens: 300,
+      })
+    );
+    cliDb.close();
+
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.GEMINI_API_KEY;
+    delete cleanEnv.GOOGLE_API_KEY;
+
+    let res = await scanAndRecordUsage({ geminiRoot, storageDir, nowMs, env: cleanEnv });
+    assert.equal(res.addedRows, 1, 'Only post-cutoff row should be added');
+    assert.equal(res.skippedPreCutoffRows, 1, 'Pre-cutoff row should be skipped');
+    let ledger = loadLedger(storageDir);
+    assert.equal(ledger.days[todayStr]['gemini-4-hydrogen'].input_tokens, 10000);
+    assert.equal(ledger.days[yesterdayStr], undefined);
+    // Re-init must NOT reset install_cutoff_ms
+    const stateAgain = loadOrInitState(storageDir, nowMs + 86400_000);
+    assert.equal(stateAgain.install_cutoff_ms, todayStart);
+
+    // -------------------------------------------------------------------------
+    // Scenario 2: Normal Family Account Accumulation
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 2: Normal family OAuth usage accumulation...');
+    const cliDb2 = new DatabaseSync(cliDbPath);
+    insertStep(
+      cliDb2,
+      3,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 120_000,
+        modelId: 1532, // gemini-3.8-flash
+        inputTokens: 20000,
+        outputTokens: 1000,
+        cacheReadTokens: 5000,
+        thoughtTokens: 200,
+      })
+    );
+    cliDb2.close();
+
+    res = await scanAndRecordUsage({ geminiRoot, storageDir, nowMs, env: cleanEnv });
+    assert.equal(res.addedRows, 1);
+    ledger = loadLedger(storageDir);
+    assert.equal(ledger.days[todayStr]['gemini-3.8-flash'].input_tokens, 20000);
+    assert.equal(res.state.cursors['antigravity-cli/conv-1.db'].last_rowid, 3);
+    // Hourly bucket mirrors the row's real Shanghai hour (todayStart + 2min => hour 00)
+    assert.equal(ledger.hours[todayStr]['00']['gemini-3.8-flash'].input_tokens, 20000);
+    assert.equal(ledger.hours[todayStr]['00']['gemini-4-hydrogen'].input_tokens, 10000);
+
+    // -------------------------------------------------------------------------
+    // Scenario 3: Multi-Account Isolation (Personal Email, API Key, & skip-offline)
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 3: Multi-account isolation & GEMINI_API_KEY exclusion...');
+    setOAuthUser(geminiRoot, 'antigravity-cli', 'personal.alice@gmail.com');
+    const cliDb3 = new DatabaseSync(cliDbPath);
+    insertStep(
+      cliDb3,
+      4,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 180_000,
+        modelId: 1525,
+        inputTokens: 50000,
+        outputTokens: 2000,
+      })
+    );
+    cliDb3.close();
+
+    res = await scanAndRecordUsage({ geminiRoot, storageDir, nowMs, env: cleanEnv });
+    assert.equal(res.addedRows, 0, 'Personal account usage must not enter family ledger');
+    assert.equal(res.skippedNonFamilyRows, 1);
+    assert.equal(res.state.cursors['antigravity-cli/conv-1.db'].last_rowid, 4, 'Cursor must still advance');
+
+    // Switch back to family email, but enable GEMINI_API_KEY env var
+    setOAuthUser(geminiRoot, 'antigravity-cli', 'family.alice@gmail.com');
+    const cliDb4 = new DatabaseSync(cliDbPath);
+    insertStep(
+      cliDb4,
+      5,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 240_000,
+        modelId: 1525,
+        inputTokens: 40000,
+        outputTokens: 1500,
+      })
+    );
+    cliDb4.close();
+
+    res = await scanAndRecordUsage({
+      geminiRoot,
+      storageDir,
+      nowMs,
+      env: { ...cleanEnv, GEMINI_API_KEY: 'AIza-external-key' },
+    });
+    assert.equal(res.addedRows, 0, 'External GEMINI_API_KEY usage must not enter family ledger');
+    assert.equal(res.state.cursors['antigravity-cli/conv-1.db'].last_rowid, 5);
+
+    // Test skip-offline fast-forwarding
+    const cliDb5 = new DatabaseSync(cliDbPath);
+    insertStep(
+      cliDb5,
+      6,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 300_000,
+        modelId: 1525,
+        inputTokens: 77777,
+        outputTokens: 777,
+      })
+    );
+    cliDb5.close();
+    const skipRes = await skipOfflineCursors({ geminiRoot, storageDir, nowMs });
+    assert.equal(skipRes.updatedDbs, 1);
+    res = await scanAndRecordUsage({ geminiRoot, storageDir, nowMs, env: cleanEnv });
+    assert.equal(res.addedRows, 0, 'Skipped offline rows must not be credited');
+    ledger = loadLedger(storageDir);
+    assert.equal(ledger.days[todayStr]['gemini-4-hydrogen'].input_tokens, 10000);
+
+    // -------------------------------------------------------------------------
+    // Scenario 4: Offline Cross-Day Backfill + Retry + Privacy Whitelist
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 4: Offline cross-day backfill & retry & privacy...');
+    // Create an isolated storage dir whose install_cutoff_ms was 2 days ago
+    const storageDir2 = path.join(geminiRoot, 'agy-family-usage-backfill');
+    saveConfig(
+      {
+        MEMBER_NICKNAME: 'Bob',
+        FAMILY_GOOGLE_EMAIL: 'family.bob@gmail.com',
+        BOARD_API_URL: baseUrl,
+        BOARD_SHARED_TOKEN: testToken,
+      },
+      storageDir2
+    );
+    loadOrInitState(storageDir2, twoDaysAgoMs); // install_cutoff_ms = 2 days ago 00:00 Shanghai
+    setOAuthUser(geminiRoot, 'antigravity', 'family.bob@gmail.com');
+    const deskDbPath = path.join(geminiRoot, 'antigravity', 'conversations', 'desk-1.db');
+    const deskDb = createConvDb(deskDbPath);
+    insertStep(
+      deskDb,
+      1,
+      makeStepMetadataBlob({
+        timestampMs: yesterdayMs,
+        modelId: 1403, // claude-opus-5-5
+        inputTokens: 10000,
+        outputTokens: 1000,
+        cacheReadTokens: 0,
+        thoughtTokens: 0,
+        apiProvider: 26,
+      })
+    );
+    insertStep(
+      deskDb,
+      2,
+      makeStepMetadataBlob({
+        timestampMs: todayStart + 3600_000,
+        modelId: 1525, // gemini-4-hydrogen
+        inputTokens: 5000,
+        outputTokens: 400,
+        cacheReadTokens: 1000,
+        thoughtTokens: 100,
+      })
+    );
+    deskDb.close();
+
+    const backfillScan = await scanAndRecordUsage({
+      geminiRoot,
+      storageDir: storageDir2,
+      nowMs,
+      env: cleanEnv,
+    });
+    assert.equal(backfillScan.addedRows, 2);
+    assert.deepEqual(backfillScan.state.dirty_dates.sort(), [yesterdayStr, todayStr].sort());
+
+    const bfLedger = loadLedger(storageDir2);
+    assert.equal(bfLedger.days[yesterdayStr]['claude-opus-5-5'].input_tokens, 10000);
+    assert.equal(bfLedger.days[todayStr]['gemini-4-hydrogen'].input_tokens, 5000);
+
+    // Simulate failed upload -> dirty_dates MUST remain intact
+    const failedSync = await syncDirtyDates({
+      storageDir: storageDir2,
+      nowMs,
+      fetchImpl: async () => ({ ok: false, status: 503 }),
+    });
+    assert.equal(failedSync.synced, false);
+    assert.equal(loadOrInitState(storageDir2, nowMs).dirty_dates.length, 2);
+
+    // Now sync to live test server -> batch sends both dates and clears dirty_dates
+    const okSync = await syncDirtyDates({
+      storageDir: storageDir2,
+      nowMs,
+    });
+    assert.equal(okSync.synced, true);
+    assert.deepEqual(okSync.acceptedDates.sort(), [yesterdayStr, todayStr].sort());
+    assert.equal(loadOrInitState(storageDir2, nowMs).dirty_dates.length, 0);
+
+    // Audit last_uploaded_payload.json strict privacy whitelist
+    const uploadedRaw = fs.readFileSync(path.join(storageDir2, 'last_uploaded_payload.json'), 'utf8');
+    const uploaded = JSON.parse(uploadedRaw);
+    assert.deepEqual(
+      Object.keys(uploaded).sort(),
+      ['client_version', 'device_hash', 'days', 'member', 'updated_at'].sort()
+    );
+    assert.ok(!uploadedRaw.includes('family.bob@gmail.com'), 'Email must never appear in payload');
+    assert.ok(!uploadedRaw.includes('desk-1'), 'Session/DB ID must never appear in payload');
+    assert.equal(uploaded.days.length, 2);
+    const uploadedToday = uploaded.days.find((d) => d.date === todayStr);
+    assert.equal(uploadedToday.hours['01']['gemini-4-hydrogen'].input_tokens, 5000, 'Hourly breakdown uploaded');
+    const uploadedYesterday = uploaded.days.find((d) => d.date === yesterdayStr);
+    assert.equal(uploadedYesterday.hours['18']['claude-opus-5-5'].input_tokens, 10000);
+
+    // -------------------------------------------------------------------------
+    // Scenario 5: Dual-Device Merge + Idempotent UPSERT + Hot-Reload New Model
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 5: Dual-device merge, idempotency, & server-only model update...');
+    const macPayload = {
+      member: 'Carol',
+      device_hash: 'mac11111',
+      days: [
+        {
+          date: todayStr,
+          models: {
+            'gemini-4-hydrogen': {
+              input_tokens: 100000,
+              output_tokens: 5000,
+              cache_read_tokens: 0,
+              thought_tokens: 0,
+              estimated_usd: 0.26,
+            },
+          },
+        },
+      ],
+      client_version: '1.0.0',
+      updated_at: new Date(nowMs).toISOString(),
+    };
+    const winPayload = {
+      member: 'Carol',
+      device_hash: 'win22222',
+      days: [
+        {
+          date: todayStr,
+          models: {
+            'gemini-4-hydrogen': {
+              input_tokens: 200000,
+              output_tokens: 10000,
+              cache_read_tokens: 0,
+              thought_tokens: 0,
+              estimated_usd: 0.52,
+            },
+            // Brand new unknown model ID reported by unmodified client plugin
+            'model-1777': {
+              input_tokens: 1000000,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              thought_tokens: 0,
+              estimated_usd: 1.25,
+            },
+          },
+        },
+      ],
+      client_version: '1.0.0',
+      updated_at: new Date(nowMs + 1000).toISOString(),
+    };
+
+    for (const p of [macPayload, macPayload, winPayload]) {
+      const r = await fetch(`${baseUrl}/api/report`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${testToken}`,
+        },
+        body: JSON.stringify(p),
+      });
+      assert.equal(r.status, 200);
+      const body = await r.json();
+      assert.equal(body.ok, true);
+    }
+
+    let boardRes = await fetch(`${baseUrl}/api/board`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    assert.equal(boardRes.status, 200);
+    let board = await boardRes.json();
+    const carol = board.today_ranking.find((m) => m.member === 'Carol');
+    assert.ok(carol, 'Carol must appear in today ranking');
+    assert.equal(carol.device_count, 2, 'Two distinct devices must merge');
+    assert.equal(carol.input_tokens, 1_300_000, 'Repeated mac11111 report must be idempotent');
+    assert.equal(carol.output_tokens, 15000);
+
+    // Update server models_catalog.json ONLY (no client update!) to recognize model 1777
+    const catalogJson = JSON.parse(fs.readFileSync(catalogCopy, 'utf8'));
+    catalogJson.enum_aliases['1777'] = 'gemini-5-ultra';
+    catalogJson.models['gemini-5-ultra'] = {
+      display_name: 'Gemini 5 Ultra',
+      provider: 'google',
+      input: 4.0,
+      output: 20.0,
+      cache_read: 0.4,
+      thought: 20.0,
+    };
+    fs.writeFileSync(catalogCopy, JSON.stringify(catalogJson, null, 2));
+    // Ensure mtime differs on fast filesystems
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(catalogCopy, futureTime, futureTime);
+
+    boardRes = await fetch(`${baseUrl}/api/board`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    const carolUpdated = board.today_ranking.find((m) => m.member === 'Carol');
+    const newModelEntry = carolUpdated.models.find((m) => m.model === 'gemini-5-ultra');
+    assert.ok(newModelEntry, 'Server should resolve model-1777 to gemini-5-ultra without client update');
+    assert.equal(newModelEntry.display_name, 'Gemini 5 Ultra');
+    assert.equal(newModelEntry.estimated_usd, 4.0, 'Server should recalculate USD from updated catalog');
+
+    // Unauthorized request must return 401
+    const unauth = await fetch(`${baseUrl}/api/board`);
+    assert.equal(unauth.status, 401);
+
+    // Hourly series + time-of-day aggregation (Bob's backfill: yesterday 18:00, today 01:00)
+    boardRes = await fetch(`${baseUrl}/api/board?range=7d&gran=1h`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    assert.equal(board.gran, '1h');
+    assert.equal(board.hour_of_day.Bob[18][1], 11000, 'Bob 18:00 tokens = 10000 in + 1000 out');
+    assert.equal(board.hour_of_day.Bob[1][1], 6500, 'Bob 01:00 tokens = 5000+400+1000+100');
+    const bobBucket = board.series.buckets.find((b) => b.t === todayStart + 3600_000);
+    assert.ok(bobBucket && bobBucket.members.Bob, 'Bob appears in the 01:00 hourly bucket');
+    boardRes = await fetch(`${baseUrl}/api/board?range=30d&gran=1h`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    assert.equal(board.gran, '1d', '1h is not allowed for 30d; server falls back to 1d');
+    const todayBucket = board.series.buckets.find((b) => b.t === todayStart);
+    assert.ok(todayBucket.members.Carol, 'Daily series includes legacy day-only reports');
+
+    // -------------------------------------------------------------------------
+    // Scenario 6: Batched uploads (chunked per request, hook-limited batches)
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 6: Batched uploads...');
+    const storageDir3 = path.join(geminiRoot, 'agy-family-usage-batch');
+    saveConfig(
+      { MEMBER_NICKNAME: 'Dan', FAMILY_GOOGLE_EMAIL: 'dan@gmail.com', BOARD_API_URL: baseUrl, BOARD_SHARED_TOKEN: testToken },
+      storageDir3
+    );
+    const batchState = loadOrInitState(storageDir3, nowMs - 20 * 86400_000);
+    const batchLedger = { days: {}, hours: {} };
+    const batchDates = [];
+    for (let i = 10; i >= 1; i--) {
+      const d = shanghaiDateFromMs(todayStart - i * 86400_000);
+      batchDates.push(d);
+      const stats = { input_tokens: 100, output_tokens: 10, cache_read_tokens: 0, thought_tokens: 0, estimated_usd: 0.01 };
+      batchLedger.days[d] = { 'gemini-3.8-flash': { ...stats } };
+      batchLedger.hours[d] = { '09': { 'gemini-3.8-flash': { ...stats } } };
+    }
+    batchState.dirty_dates = [...batchDates];
+    const posted = [];
+    const recordingFetch = async (url, init) => {
+      if (url.endsWith('/api/report')) posted.push(JSON.parse(init.body).days.map((d) => d.date));
+      return fetch(url, init);
+    };
+    const limited = await syncDirtyDates({
+      storageDir: storageDir3, nowMs, fetchImpl: recordingFetch,
+      config: undefined, state: batchState, ledger: batchLedger, maxBatches: 1,
+    });
+    assert.equal(limited.synced, true);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].length, MAX_DATES_PER_REQUEST);
+    assert.deepEqual(limited.remainingDates, batchDates.slice(MAX_DATES_PER_REQUEST), 'Oldest dates are sent first');
+    const rest = await syncDirtyDates({
+      storageDir: storageDir3, nowMs, fetchImpl: recordingFetch, state: batchState, ledger: batchLedger,
+    });
+    assert.equal(rest.synced, true);
+    assert.equal(batchState.dirty_dates.length, 0);
+    assert.equal(posted.length, 2);
+
+    // -------------------------------------------------------------------------
+    // Scenario 7: Quota snapshots (account check via CLI log, upload, board line)
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 7: Quota snapshots via fake agy CLI...');
+    const fakeAgy = writeFakeAgy(tmpRoot);
+    // Parser: proto3-omitted fraction with reset time => 0; no fraction and no reset => disabled
+    const parsed = parseQuotaOutput({ command: { data: { groups: [
+      { name: 'G', buckets: [{ window: 'weekly', reset_time: '2030-01-01T00:00:00Z' }, { window: '5h' }] },
+    ] } } });
+    assert.deepEqual(parsed, [{ name: 'G', buckets: [{ window: 'weekly', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00.000Z' }] }]);
+
+    const quotaEnv = { ...cleanEnv, AGY_FAMILY_AGY_BIN: fakeAgy };
+    // Off by default: no collection, no spawn, until config.json opts in.
+    assert.equal(loadConfig(storageDir).QUOTA_TRACKING, false, 'Quota tracking defaults to off');
+    let q = await collectAndReportQuota({ storageDir, geminiRoot, nowMs, env: quotaEnv });
+    assert.equal(q.reason, 'disabled');
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: quotaEnv, nowMs }), false, 'No spawn while disabled');
+    // Opt in by editing config.json directly (the documented way).
+    const cfgPath = path.join(storageDir, 'config.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')), QUOTA_TRACKING: true }));
+    assert.equal(loadConfig(storageDir).QUOTA_TRACKING, true);
+    saveConfig({ MEMBER_NICKNAME: 'Alice' }, storageDir);
+    assert.equal(loadConfig(storageDir).QUOTA_TRACKING, true, 'saveConfig keeps the opt-in');
+    // Token file says family, but the CLI actually authenticated a personal account => no upload
+    setOAuthUser(geminiRoot, 'antigravity-cli', 'family.alice@gmail.com');
+    q = await collectAndReportQuota({
+      storageDir, geminiRoot, nowMs, env: { ...quotaEnv, FAKE_AGY_EMAIL: 'personal.alice@gmail.com' },
+    });
+    assert.equal(q.ok, false);
+    assert.equal(q.reason, 'non_family_account');
+    assert.ok(!fs.existsSync(path.join(storageDir, 'last_uploaded_quota.json')));
+
+    q = await collectAndReportQuota({ storageDir, geminiRoot, nowMs, env: { ...quotaEnv, GEMINI_API_KEY: 'x' } });
+    assert.equal(q.reason, 'api_key_mode');
+
+    q = await collectAndReportQuota({
+      storageDir, geminiRoot, nowMs, env: { ...quotaEnv, FAKE_AGY_EMAIL: 'Family.Alice@gmail.com' },
+    });
+    assert.equal(q.ok, true, `quota upload failed: ${q.reason}`);
+    const quotaRaw = fs.readFileSync(path.join(storageDir, 'last_uploaded_quota.json'), 'utf8');
+    assert.ok(!quotaRaw.toLowerCase().includes('family.alice'), 'Email must never appear in quota payload');
+    assert.deepEqual(
+      Object.keys(JSON.parse(quotaRaw)).sort(),
+      ['client_version', 'collected_at', 'device_hash', 'groups', 'member']
+    );
+
+    boardRes = await fetch(`${baseUrl}/api/board?range=today&gran=1h`, {
+      headers: { Authorization: `Bearer ${testToken}` },
+    });
+    board = await boardRes.json();
+    const aliceQuota = board.quota.current.find((m) => m.member === 'Alice');
+    assert.ok(aliceQuota, 'Alice quota snapshot visible on board');
+    const gem = aliceQuota.groups.find((g) => g.name === 'Gemini Models');
+    assert.equal(gem.buckets.find((b) => b.window === 'weekly').remaining_fraction, 0.8);
+    const claude = aliceQuota.groups.find((g) => g.name === 'Claude and GPT models');
+    assert.equal(claude.buckets.length, 1, 'Disabled 5h bucket is dropped');
+    assert.equal(claude.buckets[0].remaining_fraction, 0);
+    const line = board.quota.series['Gemini Models'];
+    const lastPoint = line[line.length - 1];
+    assert.equal(lastPoint.avg, 0.8);
+    assert.equal(lastPoint.n, 1);
+
+    // Background spawn: throttled, detached, and ends with an uploaded snapshot
+    const spawnEnv = {
+      ...quotaEnv,
+      FAKE_AGY_EMAIL: 'family.alice@gmail.com',
+      FAKE_AGY_FRACTION: '0.6',
+      AGY_FAMILY_GEMINI_ROOT: geminiRoot,
+      AGY_FAMILY_USAGE_HOME: storageDir,
+    };
+    const spawnAt = nowMs + 20 * 60_000;
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: { ...spawnEnv, AGY_FAMILY_QUOTA_CHILD: '1' }, nowMs: spawnAt }), false, 'Never spawns from inside a collector');
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt }), true);
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt + 60_000 }), false, 'Throttled');
+    let spawnedResult = '';
+    for (let i = 0; i < 100 && spawnedResult !== 'ok'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      spawnedResult = loadQuotaState(storageDir).last_result;
+    }
+    assert.equal(spawnedResult, 'ok', 'Detached collector uploaded a snapshot');
+
+    // -------------------------------------------------------------------------
+    // Scenario 8: `init` detects the logged-in account (no nickname / email flags)
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 8: init auto-detects the family account...');
+    // Before init, a scan locks the cutoff but must not advance cursors (rows get credited later).
+    const preInitDir = path.join(tmpRoot, 'pre-init-storage');
+    const preInit = await scanAndRecordUsage({ geminiRoot, storageDir: preInitDir, nowMs, env: cleanEnv });
+    assert.equal(preInit.reason, 'not_configured');
+    assert.equal(preInit.addedRows, 0);
+    assert.deepEqual(loadOrInitState(preInitDir, nowMs).cursors, {}, 'No cursor advance before init');
+
+    const initRoot = path.join(tmpRoot, 'gemini-init');
+    const initHome = path.join(tmpRoot, 'init-storage');
+    const fakeHome = path.join(tmpRoot, 'fake-home');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const initEnv = {
+      ...cleanEnv,
+      HOME: fakeHome, USERPROFILE: fakeHome, XDG_CONFIG_HOME: fakeHome, APPDATA: fakeHome,
+      AGY_FAMILY_GEMINI_ROOT: initRoot, AGY_FAMILY_USAGE_HOME: initHome,
+    };
+    const runInit = (...extra) => {
+      try {
+        return { code: 0, out: execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'manage.mjs'), 'init',
+          '--url', baseUrl, '--token', testToken, ...extra], { env: initEnv, encoding: 'utf8', stdio: 'pipe' }) };
+      } catch (e) {
+        return { code: e.status, out: `${e.stdout}${e.stderr}` };
+      }
+    };
+    fs.mkdirSync(initRoot, { recursive: true });
+    let initRes = runInit();
+    assert.notEqual(initRes.code, 0, 'init fails when nobody is logged in');
+    assert.match(initRes.out, /No logged-in Google account/);
+
+    setOAuthUser(initRoot, 'antigravity-cli', 'Erin.Family@gmail.com');
+    initRes = runInit();
+    assert.equal(initRes.code, 0, initRes.out);
+    let initCfg = loadConfig(initHome);
+    assert.equal(initCfg.FAMILY_GOOGLE_EMAIL, 'Erin.Family@gmail.com');
+    assert.equal(initCfg.MEMBER_NAME, 'Erin.Family', 'Board name defaults to the email local part');
+    assert.equal(initCfg.QUOTA_TRACKING, false);
+    assert.ok(!('cutoff_mode' in JSON.parse(fs.readFileSync(path.join(initHome, 'config.json'), 'utf8'))));
+
+    // Two different accounts (CLI vs Desktop): must pick one explicitly when not interactive.
+    setOAuthUser(initRoot, 'antigravity', 'erin.personal@gmail.com');
+    initRes = runInit();
+    assert.notEqual(initRes.code, 0);
+    assert.match(initRes.out, /--account/);
+    initRes = runInit('--account', '1', '--name', 'Erin');
+    assert.equal(initRes.code, 0, initRes.out);
+    initCfg = loadConfig(initHome);
+    assert.equal(initCfg.FAMILY_GOOGLE_EMAIL, 'Erin.Family@gmail.com');
+    assert.equal(initCfg.MEMBER_NAME, 'Erin', '--name overrides the derived name');
+    const payloadName = buildReportPayload(initCfg, loadOrInitState(initHome, nowMs), { days: {}, hours: {} }, nowMs);
+    assert.equal(payloadName.member, 'Erin');
+    assert.ok(!JSON.stringify(payloadName).toLowerCase().includes('gmail'), 'No email in the payload');
+
+    // Board page script must parse (catches quoting mistakes in index.html).
+    const html = fs.readFileSync(path.join(SERVER_DIR, 'index.html'), 'utf8');
+    const script = html.slice(html.lastIndexOf('<script>') + 8, html.lastIndexOf('</script>'));
+    assert.doesNotThrow(() => new Function(script), 'index.html script has a syntax error');
+
+    // -------------------------------------------------------------------------
+    // Bonus: Verify Stop Hook script contract (exit 0 + stdout `{}`)
+    // -------------------------------------------------------------------------
+    console.log('Running Stop hook contract verification...');
+    const hookOut = execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'on-stop.mjs')], {
+      input: JSON.stringify({
+        conversationId: 'test-conv',
+        transcriptPath: path.join(geminiRoot, 'antigravity-cli', 'brain', 'test', 'transcript.jsonl'),
+        hookEventName: 'Stop',
+      }),
+      env: {
+        ...cleanEnv,
+        AGY_FAMILY_GEMINI_ROOT: geminiRoot,
+        AGY_FAMILY_USAGE_HOME: storageDir,
+        AGY_FAMILY_AGY_BIN: path.join(tmpRoot, 'fake-agy.mjs'),
+      },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.deepEqual(JSON.parse(hookOut.trim()), {});
+
+    console.log('\nALL 8 SCENARIOS + HOOK CONTRACT PASSED!');
+  } finally {
+    serverProc.kill('SIGTERM');
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+runTests().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});
