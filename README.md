@@ -6,7 +6,7 @@ Privacy-first usage tracker for a shared Google AI Ultra family group. Works wit
 
 ## Features
 
-- **Zero dependencies, cross-platform**: pure Node.js ESM (`.mjs`). No native builds, no npm packages.
+- **Tiny, nothing extra to install**: the release is one ~25 KB zip for every platform, bundled with `bun build` in GitHub Actions. It runs on the Node.js that ships with Antigravity Desktop (`agy-node`), or on Node.js 22.5+ if you have it. No npm dependencies.
 - **Install cutoff**: `install_cutoff_ms` is fixed to the moment the plugin first runs. Usage from before that, including earlier usage on the same day, is never counted.
 - **Row-level cursors and offline backfill**: the plugin keeps a `last_rowid` for each conversation `.db`. If you disable it for a few days, the missed rows are added back under the **Shanghai date and hour they actually happened**, then uploaded in batches.
 - **Hourly breakdown** (v1.1): each day is also split by hour, which feeds the board's 1h / 5h charts and its time-of-day view.
@@ -19,22 +19,39 @@ Privacy-first usage tracker for a shared Google AI Ultra family group. Works wit
 
 ### 1. Install the plugin
 
-`agy plugin install` takes a local directory, so clone first (a temp directory is fine; you can delete it afterwards):
+Download `agy-family-usage.zip` from the [latest release](https://github.com/sprooc/agy-family-usage/releases/latest) (the same ~25 KB file for every platform) and unzip it into agy's plugins folder. agy picks it up from there; there is no separate install step.
+
+macOS / Linux:
 
 ```bash
-git clone https://github.com/sprooc/agy-family-usage.git
-agy plugin uninstall agy-family-usage   # only if an older version is installed
-agy plugin install ./agy-family-usage
+curl -fLO https://github.com/sprooc/agy-family-usage/releases/latest/download/agy-family-usage.zip
+rm -rf ~/.gemini/config/plugins/agy-family-usage   # only when upgrading
+unzip -o agy-family-usage.zip -d ~/.gemini/config/plugins
+agy plugin list                                    # shows agy-family-usage (1 skill, 1 hook)
 ```
 
-The plugin is copied to `~/.gemini/config/plugins/agy-family-usage` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-family-usage`). Run the commands below from that directory (or from your clone; both use the same config). Node.js 22.5+ is recommended; older versions fall back to `python3` for SQLite.
+Windows (PowerShell):
+
+```powershell
+Invoke-WebRequest https://github.com/sprooc/agy-family-usage/releases/latest/download/agy-family-usage.zip -OutFile agy-family-usage.zip
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\agy-family-usage" -ErrorAction SilentlyContinue   # only when upgrading
+Expand-Archive agy-family-usage.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins" -Force
+agy plugin list
+```
+
+On Windows, use this instead of `agy plugin install`: agy 1.5.27 fails there with `rename ... Access is denied` for any plugin that has subfolders. On macOS / Linux, `agy plugin install ./agy-family-usage` (after unzipping anywhere) also works.
+
+Run the commands below from the plugin folder: `~/.gemini/config/plugins/agy-family-usage` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-family-usage`).
+
+It needs a JavaScript runtime, and finds one by itself: `node` on `PATH` (22.5+ recommended), otherwise the Node.js bundled with Antigravity Desktop. On a machine with only the `agy` CLI and no Antigravity Desktop, install [Node.js](https://nodejs.org) 22.5+.
 
 ### 2. Configure
 
 First log in to agy / Antigravity with your family-group Google account. Then ask the agent with `/family-usage`, or run this from the plugin directory:
 
 ```bash
-node scripts/manage.mjs init --url "https://<board-host>/agy-board" --token "<group shared token>"
+sh bin/agy-family-usage init --url "https://<board-host>/agy-board" --token "<group shared token>"
+# Windows: .\bin\agy-family-usage.cmd init --url ... --token ...
 ```
 
 Get the board URL and token from whoever runs the board for your group.
@@ -61,14 +78,17 @@ When an agent installs the plugin, it must not print the shared token or the con
 
 ### 4. Commands (via `/family-usage` or the CLI)
 
+From the plugin directory, run `sh bin/agy-family-usage <command>` (Windows: `.\bin\agy-family-usage.cmd <command>`):
+
 | Command | What it does |
 |---|---|
-| `node scripts/manage.mjs status` | Show config, install cutoff, pending dates, and quota tracking state |
-| `node scripts/manage.mjs sync` | Scan now and upload every pending day |
-| `node scripts/manage.mjs quota` | Take and upload one quota snapshot now |
-| `node scripts/manage.mjs board` | Print today's and the last 7 days' leaderboard |
-| `node scripts/manage.mjs audit` | Show detected accounts, the local ledger, and the last uploaded payloads |
-| `node scripts/manage.mjs skip-offline` | Fast-forward cursors without crediting the pending rows |
+| `status` | Show config, install cutoff, pending dates, and quota tracking state |
+| `sync` | Scan now and upload every pending day |
+| `quota` | Take and upload one quota snapshot now |
+| `board` | Print today's and the last 7 days' leaderboard |
+| `audit` | Show detected accounts, the local ledger, and the last uploaded payloads |
+| `skip-offline` | Fast-forward cursors without crediting the pending rows |
+| `--version` | Print the plugin version |
 
 ### 5. Quota snapshots (opt-in)
 
@@ -80,7 +100,7 @@ Quota tracking is off by default. The weekly / 5-hour quota belongs to the whole
 }
 ```
 
-Keep the other fields as they are. `init --quota on` does the same thing. Then run `node scripts/manage.mjs quota` once to check it works. The Stop hook takes over from there.
+Keep the other fields as they are. `init --quota on` does the same thing. Then run the `quota` command once to check it works. The Stop hook takes over from there.
 
 The reporting member's `agy` CLI must be logged in with the family account. Usage tracking works the same whether or not quota tracking is on.
 
@@ -97,7 +117,7 @@ Everything is stored locally in `~/.gemini/agy-family-usage/`. You can always se
 
 - `last_uploaded_payload.json`: the last usage report
 - `last_uploaded_quota.json`: the last quota snapshot
-- or run `node scripts/manage.mjs audit`
+- or run the `audit` command
 
 ### Example usage report
 
@@ -159,8 +179,20 @@ Everything is stored locally in `~/.gemini/agy-family-usage/`. You can always se
 
 Model names and prices live in the server's `models_catalog.json`, which is hot-reloaded. When a new model ships, only that server file needs updating; the plugin stays the same. Unknown model IDs are reported as `model-<id>`, and the board re-prices them once the catalog knows about them.
 
+## Development
+
+The plugin also runs straight from a clone with Node.js 22.5+ (`node scripts/manage.mjs <command>`; the source `hooks.json` runs `node scripts/on-stop.mjs`). The release package is built with [Bun](https://bun.sh):
+
+```bash
+bun tools/build.mjs --zip                       # -> dist/agy-family-usage/ and dist/agy-family-usage.zip
+node tools/smoke.mjs dist/agy-family-usage      # smoke-test the package on this OS
+```
+
+GitHub Actions (`.github/workflows/build.yml`) builds the package and smoke-tests it on Linux, macOS and Windows on every push. Pushing a `v*` tag that matches `plugin.json` publishes the zip as a GitHub release.
+
 ## Tests
 
 ```bash
 node tests/verify.mjs   # needs Python 3 and the board server checked out next to this repo
+AGY_FAMILY_PKG=dist/agy-family-usage node tests/verify.mjs   # same, through the built package
 ```

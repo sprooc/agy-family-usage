@@ -9,24 +9,29 @@ description: >-
 
 # Family Usage Tracker (`/family-usage`)
 
-Use [manage.mjs](../../scripts/manage.mjs) to run subcommands requested by the user. Always locate `manage.mjs` relative to this skill's plugin directory (two levels up from `SKILL.md`, in `scripts/manage.mjs`) and execute it with `node` (if `node` is not on `PATH`, use Antigravity Desktop's built-in Node wrapper instead: `%APPDATA%\Antigravity\bin\agy-node.cmd` on Windows, `~/Library/Application Support/Antigravity/bin/agy-node` on macOS, or `~/.config/Antigravity/bin/agy-node` on Linux).
+Run the subcommands below with the plugin's CLI, located relative to this skill's plugin directory (`<plugin_root>` is two levels up from `SKILL.md`):
+
+- **Release install** (has a `bin/` directory): `sh <plugin_root>/bin/agy-family-usage <subcommand>` on macOS / Linux, `<plugin_root>\bin\agy-family-usage.cmd <subcommand>` on Windows. These launchers use `node` from `PATH`, or the Node.js bundled with Antigravity Desktop, so no separate Node.js install is needed when Antigravity Desktop is installed.
+- **Source install** (no `bin/` directory): `node <plugin_root>/scripts/manage.mjs <subcommand>`.
+
+Below, `<cli>` stands for whichever of these applies.
 
 ## Supported Subcommands
 
 - **`init`** — Configure the board URL and shared token. The family account is detected from the Google account currently logged in to agy / Antigravity, and the board name defaults to the part of that email before `@`. Optional: `--name <display-name>`, `--account <n>` (when several accounts are logged in; `init` lists them), `--quota on|off`, `--agy-bin <path>`:
-  `node <plugin_root>/scripts/manage.mjs init --url "<board-url>" --token "<token>"`
+  `<cli> init --url "<board-url>" --token "<token>"`
 - **`sync`** — Scan local conversation DBs immediately and push all pending `dirty_dates` to the leaderboard server:
-  `node <plugin_root>/scripts/manage.mjs sync`
+  `<cli> sync`
 - **`quota`** — Run the read-only `agy usage --json` once and upload the weekly / 5-hour quota snapshot (only when the CLI is logged in with the family account). Quota tracking is **off by default**; the quota is shared by the family group, so one member is enough. To enable it, set `"QUOTA_TRACKING": true` in `~/.gemini/agy-family-usage/config.json` (or `init --quota on`):
-  `node <plugin_root>/scripts/manage.mjs quota`
+  `<cli> quota`
 - **`board`** — Fetch and display Today's and Last 7 Days' family leaderboard:
-  `node <plugin_root>/scripts/manage.mjs board`
+  `<cli> board`
 - **`audit`** — Inspect local ledger, install cutoff, detected client OAuth accounts, and the exact `last_uploaded_payload.json` sent to the server:
-  `node <plugin_root>/scripts/manage.mjs audit`
+  `<cli> audit`
 - **`skip-offline`** — Fast-forward SQLite cursors to the latest row without crediting pending rows to the family ledger (use after running a personal account while the plugin was disabled):
-  `node <plugin_root>/scripts/manage.mjs skip-offline`
+  `<cli> skip-offline`
 - **`status`** — Show current configuration, install cutoff, total ledger USD, pending dirty dates, and quota tracking state:
-  `node <plugin_root>/scripts/manage.mjs status`
+  `<cli> status`
 
 ## Rules
 

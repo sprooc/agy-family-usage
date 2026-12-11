@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **零依赖、跨平台**：只用 Node.js 原生 ESM（`.mjs`），不需要编译，也不依赖任何 npm 包。
+- **体积小，不用额外安装**：发布包是一个约 25KB 的 zip，所有平台通用，由 GitHub Actions 用 `bun build` 打包。它直接使用 Antigravity 桌面端自带的 Node.js（`agy-node`）运行，装了 Node.js 22.5+ 时优先用它。不依赖任何 npm 包。
 - **只统计安装之后的用量**：插件首次运行的时刻写入 `install_cutoff_ms`，之后永不重置。在这之前的记录（包括安装当天更早的用量）一律不计。
 - **行级游标与离线补报**：插件为每个会话 `.db` 记录 `last_rowid`。中途停用几天也没关系，重新启用后，缺失的记录会按**实际发生的日期和小时**补记，再分批上报。
 - **小时级明细**（v1.1）：每天的用量还会按小时拆分，用于看板的 1 小时 / 5 小时图表和分时段统计。
@@ -19,22 +19,39 @@
 
 ### 1. 安装插件
 
-`agy plugin install` 只接受本地目录，所以先克隆（可以克隆到临时目录，装完即可删除）：
+从 [最新 Release](https://github.com/sprooc/agy-family-usage/releases/latest) 下载 `agy-family-usage.zip`（所有平台用同一个文件，约 25KB），直接解压到 agy 的插件目录即可。agy 会自动识别，不需要再执行安装命令。
+
+macOS / Linux：
 
 ```bash
-git clone https://github.com/sprooc/agy-family-usage.git
-agy plugin uninstall agy-family-usage   # 仅在已装过旧版本时需要
-agy plugin install ./agy-family-usage
+curl -fLO https://github.com/sprooc/agy-family-usage/releases/latest/download/agy-family-usage.zip
+rm -rf ~/.gemini/config/plugins/agy-family-usage   # 仅升级时需要
+unzip -o agy-family-usage.zip -d ~/.gemini/config/plugins
+agy plugin list                                    # 应显示 agy-family-usage（1 skill, 1 hook）
 ```
 
-插件会被复制到 `~/.gemini/config/plugins/agy-family-usage`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-family-usage`）。下面的命令在这个目录下运行即可（在克隆目录下运行也一样，两者共用同一份配置）。建议使用 Node.js 22.5 及以上版本，版本较低时会改用 `python3` 读取 SQLite。
+Windows（PowerShell）：
+
+```powershell
+Invoke-WebRequest https://github.com/sprooc/agy-family-usage/releases/latest/download/agy-family-usage.zip -OutFile agy-family-usage.zip
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\agy-family-usage" -ErrorAction SilentlyContinue   # 仅升级时需要
+Expand-Archive agy-family-usage.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins" -Force
+agy plugin list
+```
+
+Windows 上请用这种方式，不要用 `agy plugin install`：agy 1.5.27 在 Windows 上安装任何带子目录的插件都会报 `rename ... Access is denied`。macOS / Linux 上也可以解压到任意位置后用 `agy plugin install ./agy-family-usage` 安装。
+
+下面的命令在插件目录下运行：`~/.gemini/config/plugins/agy-family-usage`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-family-usage`）。
+
+插件需要一个 JavaScript 运行时，会自动查找：先找 `PATH` 里的 `node`（建议 22.5 及以上），找不到就用 Antigravity 桌面端自带的 Node.js。如果机器上只装了 `agy` CLI、没装 Antigravity 桌面端，需要自行安装 [Node.js](https://nodejs.org) 22.5+。
 
 ### 2. 初始化配置
 
 先用家庭组的 Google 账号登录 agy / Antigravity。然后在对话中输入 `/family-usage` 让 Agent 帮你配置，或者在插件目录下运行：
 
 ```bash
-node scripts/manage.mjs init --url "https://<看板域名>/agy-board" --token "群共享口令"
+sh bin/agy-family-usage init --url "https://<看板域名>/agy-board" --token "群共享口令"
+# Windows：.\bin\agy-family-usage.cmd init --url ... --token ...
 ```
 
 看板地址和口令向搭建看板的群主索取。
@@ -61,14 +78,17 @@ Agent 代为安装时，不要在输出里显示群共享口令或任何 OAuth �
 
 ### 4. 常用命令（可通过 `/family-usage` 调用，也可以直接在命令行运行）
 
+在插件目录下运行 `sh bin/agy-family-usage <命令>`（Windows：`.\bin\agy-family-usage.cmd <命令>`）：
+
 | 命令 | 作用 |
 |---|---|
-| `node scripts/manage.mjs status` | 查看配置、安装起点、待上报日期和额度采集状态 |
-| `node scripts/manage.mjs sync` | 立即扫描，并上报所有待上报的日期 |
-| `node scripts/manage.mjs quota` | 立即采集并上报一次额度快照 |
-| `node scripts/manage.mjs board` | 在终端查看今日和近 7 天排行 |
-| `node scripts/manage.mjs audit` | 查看识别到的账号、本地账本和最近上传的数据 |
-| `node scripts/manage.mjs skip-offline` | 将游标快进到最新位置，积压记录不计入账本 |
+| `status` | 查看配置、安装起点、待上报日期和额度采集状态 |
+| `sync` | 立即扫描，并上报所有待上报的日期 |
+| `quota` | 立即采集并上报一次额度快照 |
+| `board` | 在终端查看今日和近 7 天排行 |
+| `audit` | 查看识别到的账号、本地账本和最近上传的数据 |
+| `skip-offline` | 将游标快进到最新位置，积压记录不计入账本 |
+| `--version` | 查看插件版本 |
 
 ### 5. 额度快照（需手动开启）
 
@@ -80,7 +100,7 @@ Agent 代为安装时，不要在输出里显示群共享口令或任何 OAuth �
 }
 ```
 
-其他字段保持不变。也可以用 `init --quota on` 达到同样效果。改完后运行一次 `node scripts/manage.mjs quota` 确认能正常上报，之后由 Stop 钩子在后台自动采集。
+其他字段保持不变。也可以用 `init --quota on` 达到同样效果。改完后运行一次 `quota` 命令确认能正常上报，之后由 Stop 钩子在后台自动采集。
 
 负责上报的成员，其 `agy` CLI 必须登录家庭组账号。是否开启额度快照不影响用量统计。
 
@@ -97,7 +117,7 @@ Agent 代为安装时，不要在输出里显示群共享口令或任何 OAuth �
 
 - `last_uploaded_payload.json`：最近一次用量上报
 - `last_uploaded_quota.json`：最近一次额度快照
-- 或运行 `node scripts/manage.mjs audit`
+- 或运行 `audit` 命令
 
 上报 JSON 的格式示例见 [README.md](README.md#example-usage-report)。
 
@@ -118,8 +138,20 @@ Agent 代为安装时，不要在输出里显示群共享口令或任何 OAuth �
 
 模型名称和单价由服务端的 `models_catalog.json` 维护，修改后自动生效。新模型发布时只需更新这个文件，不需要更新插件。
 
+## 开发
+
+也可以直接在克隆的源码目录里用 Node.js 22.5+ 运行（`node scripts/manage.mjs <命令>`；源码里的 `hooks.json` 执行 `node scripts/on-stop.mjs`）。发布包用 [Bun](https://bun.sh) 打包：
+
+```bash
+bun tools/build.mjs --zip                       # 生成 dist/agy-family-usage/ 和 dist/agy-family-usage.zip
+node tools/smoke.mjs dist/agy-family-usage      # 在当前系统上冒烟测试发布包
+```
+
+GitHub Actions（`.github/workflows/build.yml`）每次推送都会打包，并在 Linux、macOS、Windows 上做冒烟测试。推送与 `plugin.json` 版本一致的 `v*` tag 时，会把 zip 发布到 GitHub Release。
+
 ## 测试
 
 ```bash
 node tests/verify.mjs   # 需要 Python 3，以及放在本仓库同级目录下的看板服务端代码
+AGY_FAMILY_PKG=dist/agy-family-usage node tests/verify.mjs   # 同上，但通过打好的发布包运行
 ```
