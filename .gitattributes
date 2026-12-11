@@ -1,0 +1,2 @@
+*.cmd text eol=crlf
+tools/package/agy-family-usage text eol=lf

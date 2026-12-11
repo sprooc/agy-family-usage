@@ -1,0 +1,14 @@
+#!/bin/sh
+# agy-family-usage launcher for macOS / Linux.
+# Runs agy-family-usage.mjs with Node.js from PATH, or with the Node.js that ships with
+# Antigravity Desktop (agy-node). Exits 127 without output if neither is available.
+script="$(dirname "$0")/agy-family-usage.mjs"
+for runtime in node \
+  "$HOME/Library/Application Support/Antigravity/bin/agy-node" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/Antigravity/bin/agy-node"; do
+  if command -v "$runtime" >/dev/null 2>&1; then
+    exec "$runtime" "$script" "$@"
+  fi
+done
+echo "agy-family-usage: Node.js not found (install Node.js 22.5+ or Antigravity Desktop)" >&2
+exit 127
