@@ -1,6 +1,6 @@
 /**
  * Core accounting engine for agy-family-usage:
- * - Install cutoff boundary (`install_cutoff_ms`, Asia/Shanghai 00:00:00 of the install day)
+ * - Install cutoff boundary (`install_cutoff_ms`: the moment the plugin first ran)
  * - Row-level SQLite cursors (`last_rowid` + mtime/size/wal fast-skip)
  * - Real-timestamp daily + hourly bucketing (`Asia/Shanghai` YYYY-MM-DD / HH) for offline backfill
  * - Per-client Google OAuth isolation (only credits matching FAMILY_GOOGLE_EMAIL without API key mode)
@@ -148,6 +148,29 @@ export function saveConfig(newCfg, storageDir = getStorageDir()) {
 /**
  * Loads or initializes `state.json`. Once `install_cutoff_ms` is persisted, it is NEVER reset.
  */
+const CUTOFF_POLICY = 'install_time';
+
+/**
+ * One-time migration for installs whose cutoff was 00:00 of the install day (v1.1 before this fix):
+ * move the cutoff to the real install time, rebuild the ledger from scratch, and re-send every
+ * affected date so the server replaces the over-counted rows. Returns true if the ledger was reset.
+ */
+export function migrateCutoffPolicy(state, ledger) {
+  if (state.cutoff_policy === CUTOFF_POLICY) return false;
+  state.cutoff_policy = CUTOFF_POLICY;
+  const installedMs = Date.parse(state.installed_at || '');
+  if (!Number.isFinite(installedMs) || installedMs <= state.install_cutoff_ms) return false;
+  const affected = Object.keys(ledger.days || {});
+  state.install_cutoff_ms = installedMs;
+  state.cursors = {};
+  state.last_sync_at_ms = 0;
+  state.last_synced_usd = 0;
+  state.dirty_dates = [...new Set([...(state.dirty_dates || []), ...affected])].sort();
+  ledger.days = {};
+  ledger.hours = {};
+  return true;
+}
+
 export function loadOrInitState(storageDir = getStorageDir(), nowMs = Date.now(), config = null) {
   const statePath = path.join(storageDir, 'state.json');
   const existing = readJson(statePath, null);
@@ -155,6 +178,7 @@ export function loadOrInitState(storageDir = getStorageDir(), nowMs = Date.now()
     return {
       install_cutoff_ms: existing.install_cutoff_ms,
       installed_at: existing.installed_at || new Date(existing.install_cutoff_ms).toISOString(),
+      cutoff_policy: existing.cutoff_policy || '',
       last_sync_at_ms: Number(existing.last_sync_at_ms || 0),
       last_synced_usd: Number(existing.last_synced_usd || 0),
       dirty_dates: Array.isArray(existing.dirty_dates) ? [...new Set(existing.dirty_dates)].sort() : [],
@@ -164,10 +188,11 @@ export function loadOrInitState(storageDir = getStorageDir(), nowMs = Date.now()
     };
   }
 
-  const cutoffMs = shanghaiDayStartMs(nowMs);
+  // Only usage after the plugin first runs counts (not earlier usage from the same day).
   const initial = {
-    install_cutoff_ms: cutoffMs,
+    install_cutoff_ms: nowMs,
     installed_at: new Date(nowMs).toISOString(),
+    cutoff_policy: CUTOFF_POLICY,
     last_sync_at_ms: 0,
     last_synced_usd: 0,
     dirty_dates: [],
@@ -295,6 +320,7 @@ export async function scanAndRecordUsage(opts = {}) {
   const state = loadOrInitState(storageDir, nowMs, config);
   const ledger = loadLedger(storageDir);
   const triggeringClient = detectTriggeringClient(opts.hookPayload);
+  const ledgerReset = migrateCutoffPolicy(state, ledger);
 
   // Not initialized yet: lock the install cutoff but leave cursors alone, so the rows from
   // the install day are credited on the first run after `init` picks the family account.
@@ -413,7 +439,7 @@ export async function scanAndRecordUsage(opts = {}) {
     }
   }
 
-  if (addedRows > 0) {
+  if (addedRows > 0 || ledgerReset) {
     saveLedger(ledger, storageDir);
   }
   saveState(state, storageDir);
@@ -482,15 +508,11 @@ export function buildReportPayload(config, state, ledger, nowMs = Date.now(), da
   const targetDates = [...new Set(dates || state.dirty_dates || [])].sort();
   const days = [];
   for (const dateStr of targetDates) {
-    const dayModels = ledger.days?.[dateStr];
-    if (!dayModels || Object.keys(dayModels).length === 0) continue;
-    const day = { date: dateStr, models: cleanModelStats(dayModels) };
-    const dayHours = ledger.hours?.[dateStr];
-    if (dayHours && Object.keys(dayHours).length > 0) {
-      day.hours = {};
-      for (const hourStr of Object.keys(dayHours).sort()) {
-        day.hours[hourStr] = cleanModelStats(dayHours[hourStr]);
-      }
+    // A day is the device's full snapshot for that date; an empty one clears it on the server.
+    const day = { date: dateStr, models: cleanModelStats(ledger.days?.[dateStr] || {}), hours: {} };
+    const dayHours = ledger.hours?.[dateStr] || {};
+    for (const hourStr of Object.keys(dayHours).sort()) {
+      day.hours[hourStr] = cleanModelStats(dayHours[hourStr]);
     }
     days.push(day);
   }
@@ -599,18 +621,12 @@ export async function syncDirtyDates(opts = {}) {
   }
 
   const dirty = [...new Set(state.dirty_dates || [])].sort();
-  const withData = dirty.filter((d) => ledger.days?.[d] && Object.keys(ledger.days[d]).length > 0);
-  if (withData.length === 0) {
-    state.dirty_dates = [];
-    saveState(state, storageDir);
-    return { synced: false, reason: 'empty_days' };
-  }
 
   const acceptedAll = [];
   let failure = null;
   let batches = 0;
-  for (let i = 0; i < withData.length && batches < maxBatches; i += MAX_DATES_PER_REQUEST) {
-    const chunk = withData.slice(i, i + MAX_DATES_PER_REQUEST);
+  for (let i = 0; i < dirty.length && batches < maxBatches; i += MAX_DATES_PER_REQUEST) {
+    const chunk = dirty.slice(i, i + MAX_DATES_PER_REQUEST);
     const payload = buildReportPayload(config, state, ledger, nowMs, chunk);
     // Always persist the exact whitelisted payload locally for transparent user inspection
     writeJsonAtomic(path.join(storageDir, 'last_uploaded_payload.json'), payload);
@@ -628,8 +644,7 @@ export async function syncDirtyDates(opts = {}) {
   }
 
   const acceptedSet = new Set(acceptedAll);
-  // Dates without ledger data are dropped from the queue too (nothing to send).
-  state.dirty_dates = dirty.filter((d) => !acceptedSet.has(d) && withData.includes(d));
+  state.dirty_dates = dirty.filter((d) => !acceptedSet.has(d));
   state.last_sync_at_ms = nowMs;
   state.last_synced_usd = totalLedgerUsd(ledger);
   await refreshModelsCache(config, state, fetchImpl, nowMs);

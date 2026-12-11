@@ -7,7 +7,7 @@ Privacy-first usage tracker for a shared Google AI Ultra family group. Works wit
 ## Features
 
 - **Zero dependencies, cross-platform**: pure Node.js ESM (`.mjs`). No native builds, no npm packages.
-- **Install cutoff**: `install_cutoff_ms` is fixed the first time the plugin runs, at `Asia/Shanghai` 00:00 of that day. Usage from before that is never counted.
+- **Install cutoff**: `install_cutoff_ms` is fixed to the moment the plugin first runs. Usage from before that, including earlier usage on the same day, is never counted.
 - **Row-level cursors and offline backfill**: the plugin keeps a `last_rowid` for each conversation `.db`. If you disable it for a few days, the missed rows are added back under the **Shanghai date and hour they actually happened**, then uploaded in batches.
 - **Hourly breakdown** (v1.1): each day is also split by hour, which feeds the board's 1h / 5h charts and its time-of-day view.
 - **Weekly / 5-hour quota snapshots** (v1.1, **off by default**): every 15 minutes at most, a detached background process runs the read-only `agy usage --json`. It uses no model turns and no tokens. The snapshot is uploaded only if the account the CLI actually used matches the family account. The quota is shared by the whole family group, so **one member turning this on is enough**; see [Quota snapshots](#5-quota-snapshots-opt-in).

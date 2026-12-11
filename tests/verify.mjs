@@ -236,7 +236,11 @@ async function runTests() {
       },
       storageDir
     );
-    const initialState = loadOrInitState(storageDir, nowMs);
+    // The cutoff is the exact moment the plugin first runs (not 00:00 of that day).
+    const midDayDir = path.join(tmpRoot, 'mid-day-install');
+    assert.equal(loadOrInitState(midDayDir, nowMs).install_cutoff_ms, nowMs, 'Cutoff = first run time');
+    // Here the plugin first ran at 00:00 today, so earlier rows are skipped and later ones counted.
+    const initialState = loadOrInitState(storageDir, todayStart);
     assert.equal(initialState.install_cutoff_ms, todayStart);
 
     setOAuthUser(geminiRoot, 'antigravity-cli', 'Family.Alice@gmail.com');
@@ -803,6 +807,49 @@ async function runTests() {
     assert.doesNotThrow(() => new Function(script), 'index.html script has a syntax error');
 
     // -------------------------------------------------------------------------
+    // Scenario 9: Old day-start cutoff is migrated; server rows are replaced, not merged
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 9: Cutoff migration & server-side day replacement...');
+    const migRoot = path.join(tmpRoot, 'gemini-mig');
+    const migDir = path.join(tmpRoot, 'mig-storage');
+    saveConfig({ FAMILY_GOOGLE_EMAIL: 'mia@gmail.com', BOARD_API_URL: baseUrl, BOARD_SHARED_TOKEN: testToken }, migDir);
+    setOAuthUser(migRoot, 'antigravity-cli', 'mia@gmail.com');
+    const installedAt = todayStart + Math.floor((nowMs - todayStart) / 2);
+    const migYesterday = shanghaiDateFromMs(todayStart - 86400_000);
+    const migToday = shanghaiDateFromMs(todayStart);
+    const st = (inp) => ({ input_tokens: inp, output_tokens: 0, cache_read_tokens: 0, thought_tokens: 0, estimated_usd: inp / 1e6 });
+    // What a v1.1 client with the old 00:00 cutoff had already recorded and uploaded.
+    fs.writeFileSync(path.join(migDir, 'state.json'), JSON.stringify({
+      install_cutoff_ms: todayStart - 86400_000, installed_at: new Date(installedAt).toISOString(),
+      dirty_dates: [migYesterday, migToday], cursors: {},
+    }));
+    fs.writeFileSync(path.join(migDir, 'family_ledger.json'), JSON.stringify({
+      days: { [migYesterday]: { 'gemini-4-hydrogen': st(5000) }, [migToday]: { 'gemini-4-hydrogen': st(7000) } },
+      hours: { [migYesterday]: { '10': { 'gemini-4-hydrogen': st(5000) } }, [migToday]: { '00': { 'gemini-4-hydrogen': st(7000) } } },
+    }));
+    let migSync = await syncDirtyDates({ storageDir: migDir, nowMs, force: true });
+    assert.equal(migSync.synced, true);
+    const miaBoard = async (q) => (await (await fetch(`${baseUrl}/api/board?${q}`, { headers: { Authorization: `Bearer ${testToken}` } })).json())
+      .range_ranking.find((r) => r.member === 'mia');
+    assert.equal((await miaBoard('range=7d')).input_tokens, 12000, 'Over-counted rows are on the server');
+
+    const migDb = createConvDb(path.join(migRoot, 'antigravity-cli', 'conversations', 'mig.db'));
+    insertStep(migDb, 1, makeStepMetadataBlob({ timestampMs: installedAt - 60_000, modelId: 1525, inputTokens: 7000, outputTokens: 0 }));
+    insertStep(migDb, 2, makeStepMetadataBlob({ timestampMs: installedAt + 1_000, modelId: 1525, inputTokens: 300, outputTokens: 0 }));
+    migDb.close();
+    const migScan = await scanAndRecordUsage({ geminiRoot: migRoot, storageDir: migDir, nowMs, env: cleanEnv });
+    assert.equal(migScan.state.install_cutoff_ms, installedAt, 'Cutoff moved to the real install time');
+    assert.equal(migScan.addedRows, 1, 'Only the post-install row is credited');
+    assert.deepEqual(migScan.state.dirty_dates, [migYesterday, migToday], 'Affected dates are re-sent');
+    migSync = await syncDirtyDates({ storageDir: migDir, nowMs, force: true });
+    assert.equal(migSync.synced, true);
+    const miaNow = await miaBoard('range=7d');
+    assert.equal(miaNow.input_tokens, 300, 'Server rows replaced by the corrected snapshot');
+    assert.equal(await miaBoard(`from=${migYesterday}&to=${migYesterday}`), undefined, 'Empty day clears the old rows');
+    const migAgain = await scanAndRecordUsage({ geminiRoot: migRoot, storageDir: migDir, nowMs, env: cleanEnv });
+    assert.equal(migAgain.addedRows, 0, 'Migration runs once');
+
+    // -------------------------------------------------------------------------
     // Bonus: Verify Stop Hook script contract (exit 0 + stdout `{}`)
     // -------------------------------------------------------------------------
     console.log('Running Stop hook contract verification...');
@@ -823,7 +870,7 @@ async function runTests() {
     });
     assert.deepEqual(JSON.parse(hookOut.trim()), {});
 
-    console.log('\nALL 8 SCENARIOS + HOOK CONTRACT PASSED!');
+    console.log('\nALL 9 SCENARIOS + HOOK CONTRACT PASSED!');
   } finally {
     serverProc.kill('SIGTERM');
     fs.rmSync(tmpRoot, { recursive: true, force: true });
