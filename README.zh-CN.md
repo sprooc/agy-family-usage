@@ -19,11 +19,15 @@
 
 ### 1. 安装插件
 
+`agy plugin install` 只接受本地目录，所以先克隆（可以克隆到临时目录，装完即可删除）：
+
 ```bash
-agy plugin install https://github.com/sprooc/agy-family-usage
-# 或从本地目录安装
-agy plugin install /path/to/agy-family-usage
+git clone https://github.com/sprooc/agy-family-usage.git
+agy plugin uninstall agy-family-usage   # 仅在已装过旧版本时需要
+agy plugin install ./agy-family-usage
 ```
+
+插件会被复制到 `~/.gemini/config/plugins/agy-family-usage`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-family-usage`）。下面的命令在这个目录下运行即可（在克隆目录下运行也一样，两者共用同一份配置）。建议使用 Node.js 22.5 及以上版本，版本较低时会改用 `python3` 读取 SQLite。
 
 ### 2. 初始化配置
 
@@ -44,7 +48,18 @@ node scripts/manage.mjs init --url "https://<看板域名>/agy-board" --token "�
 - `--quota on|off`：额度快照，默认关闭
 - `--agy-bin <路径>`：`agy` 不在 `PATH` 中时指定路径
 
-### 3. 常用命令（可通过 `/family-usage` 调用，也可以直接在命令行运行）
+`init` 可能出现的情况：
+
+- 提示没有登录账号：先登录家庭组账号，再重新运行。
+- 登录了多个账号：在终端里运行会让你选择。由 Agent 运行（非交互）时会报错并列出账号，Agent 应询问用户哪个是家庭组账号，再加上 `--account <序号>` 重新运行。
+
+### 3. 验证
+
+依次运行 `status`、`sync`、`board`（见下表），确认配置正确、能连上看板。之后**新开一个 agy 会话**，Stop 钩子才会生效，此后每次对话结束都会自动统计和上报。
+
+Agent 代为安装时，不要在输出里显示群共享口令或任何 OAuth 令牌文件的内容。
+
+### 4. 常用命令（可通过 `/family-usage` 调用，也可以直接在命令行运行）
 
 | 命令 | 作用 |
 |---|---|
@@ -55,7 +70,7 @@ node scripts/manage.mjs init --url "https://<看板域名>/agy-board" --token "�
 | `node scripts/manage.mjs audit` | 查看识别到的账号、本地账本和最近上传的数据 |
 | `node scripts/manage.mjs skip-offline` | 将游标快进到最新位置，积压记录不计入账本 |
 
-### 4. 额度快照（需手动开启）
+### 5. 额度快照（需手动开启）
 
 额度快照默认关闭。周额度和 5 小时额度是整个家庭组共享的，只需要**一位**成员上报。由这位成员编辑 `~/.gemini/agy-family-usage/config.json`（Windows 为 `%USERPROFILE%\.gemini\agy-family-usage\config.json`），加入或修改：
 
