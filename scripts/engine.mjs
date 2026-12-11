@@ -18,7 +18,7 @@ import { parseStepMetadata } from './protobuf.mjs';
 import { readMaxStepRowid, readModelLabelWindows, readStepsAfterRowid } from './sqlite-reader.mjs';
 import { LABEL_WINDOW_BYTES, parseLabelWindow } from './model-labels.mjs';
 
-export const CLIENT_VERSION = '1.2.0';
+export const CLIENT_VERSION = '1.3.0';
 export const CLIENT_DIR_NAMES = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;

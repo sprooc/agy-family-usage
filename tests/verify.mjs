@@ -847,6 +847,24 @@ async function runTests() {
     await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
     assert.equal(loadLedger(lblDir).days[lblDate]['gemini-4-carbon'].input_tokens, 570);
 
+    // Names that v1.2 clients reported for the wrong enums are re-read on the server; newer ones are not.
+    const legacyRow = { input_tokens: 1000, output_tokens: 0, cache_read_tokens: 0, thought_tokens: 0, estimated_usd: 0 };
+    for (const [member, client_version] of [['olaf', '1.2.0'], ['pia', '1.3.0']]) {
+      const r = await fetch(`${baseUrl}/api/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testToken}` },
+        body: JSON.stringify({
+          member, device_hash: `${member}0001`, client_version, updated_at: new Date(nowMs).toISOString(),
+          days: [{ date: todayStr, models: { 'gemini-3.1-flash-lite': legacyRow, 'gemini-3.8-flash': legacyRow } }],
+        }),
+      });
+      assert.equal(r.status, 200);
+    }
+    const legacyBoard = await (await fetch(`${baseUrl}/api/board?range=today`, { headers: { Authorization: `Bearer ${testToken}` } })).json();
+    const modelsOf = (m) => legacyBoard.today_ranking.find((r) => r.member === m).models.map((x) => x.model).sort();
+    assert.deepEqual(modelsOf('olaf'), ['gemini-4-carbon', 'gemini-4-neon'], 'v1.2 names mapped to the real models');
+    assert.deepEqual(modelsOf('pia'), ['gemini-3.1-flash-lite', 'gemini-3.8-flash'], 'v1.3 names kept');
+
     // -------------------------------------------------------------------------
     // Bonus: Verify Stop Hook script contract (exit 0 + stdout `{}`)
     // -------------------------------------------------------------------------
