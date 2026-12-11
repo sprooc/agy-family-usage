@@ -10,7 +10,7 @@ Privacy-first usage tracker for a shared Google AI Ultra family group. Works wit
 - **Install cutoff**: `install_cutoff_ms` is fixed to the moment the plugin first runs. Usage from before that, including earlier usage on the same day, is never counted.
 - **Row-level cursors and offline backfill**: the plugin keeps a `last_rowid` for each conversation `.db`. If you disable it for a few days, the missed rows are added back under the **Shanghai date and hour they actually happened**, then uploaded in batches.
 - **Hourly breakdown** (v1.1): each day is also split by hour, which feeds the board's 1h / 5h charts and its time-of-day view.
-- **Weekly / 5-hour quota snapshots** (v1.1, **off by default**): every 15 minutes at most, a detached background process runs the read-only `agy usage --json`. It uses no model turns and no tokens. The snapshot is uploaded only if the account the CLI actually used matches the family account. The quota is shared by the whole family group, so **one member turning this on is enough**; see [Quota snapshots](#5-quota-snapshots-opt-in).
+- **Weekly / 5-hour quota snapshots** (**off by default**): one member can run the read-only quota check every 30 minutes, even when no one is chatting. It uses no model turns or tokens and uploads only when the CLI is logged in to the family account. See [Quota snapshots](#5-quota-snapshots-opt-in).
 - **Multi-account isolation**: each client's active Google OAuth email is compared **locally** with the family account that `init` detected. Personal accounts and `GEMINI_API_KEY` / `GOOGLE_API_KEY` sessions are skipped. If you used a personal account while the plugin was disabled, `skip-offline` lets you skip that backlog.
 - **Multi-device merge**: `device_hash` is an 8-character SHA-256 of hostname + OS. The board adds up all devices under the same name, so log in with the same family account (or use the same `--name`) on every device.
 - **Never blocks the IDE or CLI**: the Stop hook always exits `0` and prints `{}`. HTTP calls time out after ≤ 2.5 s. Uploads are throttled to every 3 minutes, unless $0.50+ of new usage or a past day is pending, in which case they go out right away.
@@ -100,9 +100,39 @@ Quota tracking is off by default. The weekly / 5-hour quota belongs to the whole
 }
 ```
 
-Keep the other fields as they are. `init --quota on` does the same thing. Then run the `quota` command once to check it works. The Stop hook takes over from there.
+Keep the other fields as they are. `init --quota on` does the same thing. Run the `quota` command once to check it works. With the default setup, the Stop hook can collect a snapshot after a conversation at most once every 30 minutes.
 
 The reporting member's `agy` CLI must be logged in with the family account. Usage tracking works the same whether or not quota tracking is on.
+
+#### Update every 30 minutes while idle
+
+On the reporting device, schedule the `quota` command every 30 minutes under the same OS user that is logged in to `agy`. Once the task works, set `"QUOTA_SCHEDULED": true` in the same config file so the Stop hook leaves quota collection to the scheduler. The device needs to be awake and online. Turn off the scheduled task and remove `QUOTA_SCHEDULED` to return to the Stop hook.
+
+On Linux with systemd, put these two files in `~/.config/systemd/user/`:
+
+`agy-family-quota.service`
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/bin/sh "%h/.gemini/config/plugins/agy-family-usage/bin/agy-family-usage" quota
+```
+
+`agy-family-quota.timer`
+
+```ini
+[Timer]
+OnCalendar=*-*-* *:00,30:00
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Run `systemctl --user daemon-reload`, `systemctl --user start agy-family-quota.service`, and `systemctl --user enable --now agy-family-quota.timer`. If the service cannot find `agy`, set `AGY_BIN` in the plugin config to its absolute path.
+
+On macOS, use a user LaunchAgent with `StartInterval` set to `1800` and pass the absolute path to the shell launcher followed by `quota`. On Windows, use Task Scheduler to run the full path to `bin\agy-family-usage.cmd` with the argument `quota` every 30 minutes under your user account.
 
 ## Privacy
 
