@@ -207,7 +207,9 @@ Everything is stored locally in `~/.gemini/agy-family-usage/`. You can always se
 
 ## New models
 
-Model names and prices live in the server's `models_catalog.json`, which is hot-reloaded. When a new model ships, only that server file needs updating; the plugin stays the same. Unknown model IDs are reported as `model-<id>`, and the board re-prices them once the catalog knows about them.
+The plugin names each model from the label Antigravity records with every generation (the one shown in the model picker, e.g. `Gemini 4 Neon (XHigh)` → `gemini-4-neon`; all effort tiers of a model share its price). Usage rows only carry a numeric model ID, and Google reassigns those IDs to models and tiers over time, so a fixed ID table is only the fallback. Rows without a label and unknown to that table are reported as `model-<id>`.
+
+Model prices, and aliases for unusual labels or IDs, live in the server's `models_catalog.json`, which is hot-reloaded. When a new model ships, only that server file needs updating; the plugin stays the same, and the board re-prices stored reports at once.
 
 ## Development
 

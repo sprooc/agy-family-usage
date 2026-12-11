@@ -108,6 +108,59 @@ print(json.dumps(rows))
 }
 
 /**
+ * Reads, for `gen_metadata` rows with `idx > afterIdx`, the small window that starts at the
+ * `model_enum` key (enum name + model label; see model-labels.mjs). Only that window leaves
+ * SQLite: whole rows can be tens of MB.
+ * @param {string} dbPath
+ * @param {number} afterIdx
+ * @param {number} windowBytes
+ * @returns {Promise<Array<{idx:number, win:Buffer}>>} [] if the table is missing or unreadable
+ */
+export async function readModelLabelWindows(dbPath, afterIdx, windowBytes) {
+  const sql =
+    "SELECT idx, substr(data, instr(data, CAST('model_enum' AS BLOB)), ?) AS win FROM gen_metadata " +
+    "WHERE idx > ? AND instr(data, CAST('model_enum' AS BLOB)) > 0 ORDER BY idx ASC";
+  const viaDriver = await withDb(
+    dbPath,
+    (db) =>
+      db.all(sql, windowBytes, afterIdx).map((r) => ({
+        idx: Number(r.idx),
+        win: r.win ? Buffer.from(r.win) : null,
+      })),
+    []
+  );
+  if (viaDriver !== undefined) return viaDriver;
+
+  const pyCode = `
+import json, sqlite3, sys, base64
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+rows = []
+try:
+    for idx, win in conn.execute(sys.argv[2], (int(sys.argv[3]), int(sys.argv[4]))):
+        rows.append({"idx": int(idx), "win_b64": base64.b64encode(win).decode("ascii") if win else None})
+except sqlite3.Error:
+    pass
+finally:
+    conn.close()
+print(json.dumps(rows))
+`;
+  const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+  try {
+    const out = execFileSync(pyBin, ['-c', pyCode, dbPath, sql, String(windowBytes), String(afterIdx)], {
+      encoding: 'utf8',
+      timeout: 4000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    return JSON.parse(out || '[]').map((r) => ({
+      idx: Number(r.idx),
+      win: r.win_b64 ? Buffer.from(r.win_b64, 'base64') : null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Reads the maximum `rowid` in the `steps` table of a conversation SQLite DB.
  * @param {string} dbPath
  * @returns {Promise<number>}

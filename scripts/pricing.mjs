@@ -1,29 +1,38 @@
 /**
- * Model enum mapping and equivalent API pricing (USD per 1M tokens).
+ * Model keys and equivalent API pricing (USD per 1M tokens).
  *
- * Unknown future model IDs are preserved as `model_<id>` (or raw string) and
- * priced using a conservative default fallback rate locally. The server also
- * maintains an authoritative hot-reloadable `models_catalog.json` so new models
- * only require updating server data without updating the client plugin.
+ * Model identity comes first from the labels Antigravity records per generation (model-labels.mjs).
+ * MODEL_ENUM_MAP is only the fallback for rows without a label: placeholder enums are reassigned
+ * by Google's server config, so these entries (labels seen on 2026-12-11) can go stale. Unknown
+ * IDs are kept as `model-<id>`, so the server catalog's `enum_aliases` can name them later, and
+ * are priced locally at FALLBACK_RATE. The board always prices from the server catalog.
  */
 
+import { LABEL_ALIASES, modelKeyFromLabel } from './model-labels.mjs';
+
 export const MODEL_ENUM_MAP = {
-  // Gemini 4 / 3.x / 2.5 series (verified from Antigravity binary descriptors)
-  1400: 'claude-sonnet-4-5',
-  1401: 'claude-sonnet-4-5',
-  1402: 'claude-sonnet-5-5',
-  1403: 'claude-opus-5-5',
-  1420: 'gemini-3.1-flash-lite',
-  1427: 'gemini-3.1-flash-lite',
-  1432: 'gemini-4-hydrogen',
-  1465: 'gemini-3.8-flash',
-  1525: 'gemini-4-hydrogen',
-  1526: 'gemini-4-hydrogen',
-  1530: 'gemini-4-argon',
-  1531: 'gemini-4-neon',
-  1532: 'gemini-3.8-flash',
-  1537: 'gemini-4-carbon',
-  1669: 'gemini-4-hydrogen',
+  342: 'gpt-oss-120b', // GPT-OSS 120B (Medium)
+  1319: 'gemini-3.8-flash', // Gemini 3.8 Flash (Medium)
+  1320: 'gemini-3.8-flash', // (Low)
+  1401: 'claude-opus-5-5', // Claude Opus 5.5 (Medium)
+  1402: 'claude-opus-5-5', // (High)
+  1403: 'claude-sonnet-5-5', // Claude Sonnet 5.5 (Low)
+  1404: 'claude-sonnet-5-5', // (Medium)
+  1417: 'gemini-4-argon', // Gemini 4 Argon (High)
+  1418: 'gemini-4-argon', // (Medium)
+  1419: 'gemini-4-argon', // (Low)
+  1427: 'gemini-4-carbon', // Gemini 4 Carbon (High)
+  1437: 'gemini-4-carbon', // (Medium)
+  1525: 'gemini-4-hydrogen', // Gemini 4 Hydrogen (High)
+  1526: 'gemini-4-hydrogen', // (Medium)
+  1528: 'gemini-4-hydrogen', // (XHigh)
+  1530: 'gemini-4-hydrogen', // (High, tiered)
+  1531: 'gemini-4-hydrogen', // (XHigh, tiered)
+  1532: 'gemini-4-neon', // Gemini 4 Neon (High)
+  1533: 'gemini-4-neon', // (Medium)
+  1535: 'gemini-4-neon', // (XHigh)
+  1537: 'gemini-4-neon', // Orchestrator (Neon)
+  1669: 'gemini-4-hydrogen', // Gemini 4 Hydrogen (Orchestrator)
 };
 
 // Standard public API pricing in USD per 1,000,000 tokens
@@ -123,23 +132,29 @@ export const FALLBACK_RATE = {
 };
 
 /**
- * Resolves a numeric model enum (and optional cached server catalog) to a canonical model key.
+ * Resolves a usage row's model to a canonical model key.
+ * Order: the label recorded for this enum (`labels`), then the server catalog's `enum_aliases`,
+ * then MODEL_ENUM_MAP, then `model-<id>`.
  * @param {number|string} modelIdOrName
  * @param {number|null} apiProvider
  * @param {object|null} serverCatalog
+ * @param {Record<string,string>|null} labels enum id -> picker label, e.g. {"1535": "Gemini 4 Neon (XHigh)"}
  * @returns {string}
  */
-export function resolveModelKey(modelIdOrName, apiProvider = null, serverCatalog = null) {
+export function resolveModelKey(modelIdOrName, apiProvider = null, serverCatalog = null, labels = null) {
+  const aliasOf = (key) => serverCatalog?.enum_aliases?.[key] || LABEL_ALIASES[key] || key;
   if (typeof modelIdOrName === 'string' && modelIdOrName.trim()) {
-    const raw = modelIdOrName.trim();
-    const alias = serverCatalog?.enum_aliases?.[raw];
-    return alias || raw;
+    return aliasOf(modelIdOrName.trim());
   }
   const num = Number(modelIdOrName);
   if (!Number.isFinite(num) || num <= 0) {
     return 'unknown-model';
   }
   const numKey = String(num);
+  const fromLabel = modelKeyFromLabel(labels?.[numKey]);
+  if (fromLabel) {
+    return aliasOf(fromLabel);
+  }
   if (serverCatalog?.enum_aliases?.[numKey]) {
     return serverCatalog.enum_aliases[numKey];
   }

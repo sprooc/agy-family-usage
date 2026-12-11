@@ -4,6 +4,10 @@
  */
 
 import { HOOK_MAX_BATCHES, scanAndRecordUsage, syncDirtyDates } from './engine.mjs';
+
+// The hook's timeout is 10 s; a one-time rescan of many conversations can take longer, so it is
+// spread over several turns and uploads only once the ledger is complete.
+const HOOK_SCAN_BUDGET_MS = 5000;
 import { maybeSpawnQuotaCollector } from './quota.mjs';
 
 async function readStdinJson() {
@@ -33,13 +37,15 @@ async function readStdinJson() {
 export async function runHook() {
   try {
     const hookPayload = await readStdinJson();
-    const scanRes = await scanAndRecordUsage({ hookPayload });
-    await syncDirtyDates({
-      config: scanRes.config,
-      state: scanRes.state,
-      ledger: scanRes.ledger,
-      maxBatches: HOOK_MAX_BATCHES,
-    });
+    const scanRes = await scanAndRecordUsage({ hookPayload, timeBudgetMs: HOOK_SCAN_BUDGET_MS });
+    if (!scanRes.incomplete) {
+      await syncDirtyDates({
+        config: scanRes.config,
+        state: scanRes.state,
+        ledger: scanRes.ledger,
+        maxBatches: HOOK_MAX_BATCHES,
+      });
+    }
   } catch {
     // Fail open silently to never disrupt IDE or CLI workflow
   }

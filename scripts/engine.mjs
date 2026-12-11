@@ -15,7 +15,8 @@ import path from 'node:path';
 import { detectTriggeringClient, resolveClientAuth } from './auth.mjs';
 import { estimateUsd, resolveModelKey } from './pricing.mjs';
 import { parseStepMetadata } from './protobuf.mjs';
-import { readMaxStepRowid, readStepsAfterRowid } from './sqlite-reader.mjs';
+import { readMaxStepRowid, readModelLabelWindows, readStepsAfterRowid } from './sqlite-reader.mjs';
+import { LABEL_WINDOW_BYTES, parseLabelWindow } from './model-labels.mjs';
 
 export const CLIENT_VERSION = '1.2.0';
 export const CLIENT_DIR_NAMES = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
@@ -152,6 +153,31 @@ export function saveConfig(newCfg, storageDir = getStorageDir()) {
  * Loads or initializes `state.json`. Once `install_cutoff_ms` is persisted, it is NEVER reset.
  */
 const CUTOFF_POLICY = 'install_time';
+// Bump when model keys change for rows already in the ledger; the ledger is then rebuilt.
+const MODEL_KEY_POLICY = 'labels_v1';
+
+/** Clears the ledger and cursors so the next scan rebuilds it, and re-sends every date it had. */
+function resetLedgerForRescan(state, ledger) {
+  const affected = Object.keys(ledger.days || {});
+  state.cursors = {};
+  state.last_sync_at_ms = 0;
+  state.last_synced_usd = 0;
+  state.dirty_dates = [...new Set([...(state.dirty_dates || []), ...affected])].sort();
+  ledger.days = {};
+  ledger.hours = {};
+}
+
+/**
+ * One-time rebuild for ledgers keyed by the old fixed enum table (v1.2 and earlier), which named
+ * several models wrongly (e.g. Gemini 4 Neon as Gemini 3.8 Flash). Rows are re-read from the
+ * conversation DBs and keyed by Antigravity's own model labels. Returns true if the ledger was reset.
+ */
+export function migrateModelKeys(state, ledger) {
+  if (state.model_key_policy === MODEL_KEY_POLICY) return false;
+  state.model_key_policy = MODEL_KEY_POLICY;
+  resetLedgerForRescan(state, ledger);
+  return true;
+}
 
 /**
  * One-time migration for installs whose cutoff was 00:00 of the install day (v1.1 before this fix):
@@ -163,14 +189,8 @@ export function migrateCutoffPolicy(state, ledger) {
   state.cutoff_policy = CUTOFF_POLICY;
   const installedMs = Date.parse(state.installed_at || '');
   if (!Number.isFinite(installedMs) || installedMs <= state.install_cutoff_ms) return false;
-  const affected = Object.keys(ledger.days || {});
   state.install_cutoff_ms = installedMs;
-  state.cursors = {};
-  state.last_sync_at_ms = 0;
-  state.last_synced_usd = 0;
-  state.dirty_dates = [...new Set([...(state.dirty_dates || []), ...affected])].sort();
-  ledger.days = {};
-  ledger.hours = {};
+  resetLedgerForRescan(state, ledger);
   return true;
 }
 
@@ -182,6 +202,8 @@ export function loadOrInitState(storageDir = getStorageDir(), nowMs = Date.now()
       install_cutoff_ms: existing.install_cutoff_ms,
       installed_at: existing.installed_at || new Date(existing.install_cutoff_ms).toISOString(),
       cutoff_policy: existing.cutoff_policy || '',
+      model_key_policy: existing.model_key_policy || '',
+      model_labels: existing.model_labels && typeof existing.model_labels === 'object' ? existing.model_labels : {},
       last_sync_at_ms: Number(existing.last_sync_at_ms || 0),
       last_synced_usd: Number(existing.last_synced_usd || 0),
       dirty_dates: Array.isArray(existing.dirty_dates) ? [...new Set(existing.dirty_dates)].sort() : [],
@@ -196,6 +218,8 @@ export function loadOrInitState(storageDir = getStorageDir(), nowMs = Date.now()
     install_cutoff_ms: nowMs,
     installed_at: new Date(nowMs).toISOString(),
     cutoff_policy: CUTOFF_POLICY,
+    model_key_policy: MODEL_KEY_POLICY,
+    model_labels: {},
     last_sync_at_ms: 0,
     last_synced_usd: 0,
     dirty_dates: [],
@@ -316,6 +340,8 @@ function totalLedgerUsd(ledger) {
  * crediting family usage only for client directories whose active auth matches FAMILY_GOOGLE_EMAIL.
  */
 export async function scanAndRecordUsage(opts = {}) {
+  const startedAt = performance.now();
+  const deadline = opts.timeBudgetMs ? startedAt + opts.timeBudgetMs : Infinity;
   const nowMs = opts.nowMs ?? Date.now();
   const geminiRoot = opts.geminiRoot || getGeminiRoot();
   const storageDir = opts.storageDir || getStorageDir();
@@ -323,7 +349,8 @@ export async function scanAndRecordUsage(opts = {}) {
   const state = loadOrInitState(storageDir, nowMs, config);
   const ledger = loadLedger(storageDir);
   const triggeringClient = detectTriggeringClient(opts.hookPayload);
-  const ledgerReset = migrateCutoffPolicy(state, ledger);
+  const cutoffReset = migrateCutoffPolicy(state, ledger);
+  const ledgerReset = migrateModelKeys(state, ledger) || cutoffReset;
 
   // Not initialized yet: lock the install cutoff but leave cursors alone, so the rows from
   // the install day are credited on the first run after `init` picks the family account.
@@ -350,6 +377,7 @@ export async function scanAndRecordUsage(opts = {}) {
   let addedRows = 0;
   let skippedNonFamilyRows = 0;
   let skippedPreCutoffRows = 0;
+  let incomplete = false;
   const touchedDates = new Set();
 
   for (const item of dbFiles) {
@@ -378,8 +406,26 @@ export async function scanAndRecordUsage(opts = {}) {
       continue;
     }
 
+    // Out of time (a large rescan inside the Stop hook): keep what is done, continue next run.
+    if (performance.now() > deadline) {
+      incomplete = true;
+      break;
+    }
+
     const afterRowid = prevCursor ? Number(prevCursor.last_rowid || 0) : 0;
     const rows = await readStepsAfterRowid(item.dbPath, afterRowid);
+
+    // Model labels of this conversation (enum id -> label), from generations not read before.
+    const dbLabels = { ...(prevCursor?.labels || {}) };
+    let genIdx = prevCursor ? Number(prevCursor.gen_idx ?? -1) : -1;
+    for (const { idx, win } of await readModelLabelWindows(item.dbPath, genIdx, LABEL_WINDOW_BYTES)) {
+      if (idx > genIdx) genIdx = idx;
+      const info = parseLabelWindow(win);
+      if (!info) continue;
+      dbLabels[info.enumId] = info.label;
+      state.model_labels[info.enumId] = info.label;
+    }
+    const labels = { ...state.model_labels, ...dbLabels };
 
     const auth = authByClient[item.clientName];
     const isAuthorizedFamily = Boolean(
@@ -415,7 +461,8 @@ export async function scanAndRecordUsage(opts = {}) {
       const modelKey = resolveModelKey(
         parsed.usage.modelId,
         parsed.usage.apiProvider,
-        state.models_cache
+        state.models_cache,
+        labels
       );
 
       if (!ledger.days[dateStr]) ledger.days[dateStr] = {};
@@ -432,6 +479,8 @@ export async function scanAndRecordUsage(opts = {}) {
 
     state.cursors[item.dbKey] = {
       last_rowid: maxRowid,
+      gen_idx: genIdx,
+      labels: dbLabels,
       ...snap,
     };
   }
@@ -442,7 +491,7 @@ export async function scanAndRecordUsage(opts = {}) {
     }
   }
 
-  if (addedRows > 0 || ledgerReset) {
+  if (addedRows > 0 || ledgerReset || incomplete) {
     saveLedger(ledger, storageDir);
   }
   saveState(state, storageDir);
@@ -455,6 +504,7 @@ export async function scanAndRecordUsage(opts = {}) {
     addedRows,
     skippedNonFamilyRows,
     skippedPreCutoffRows,
+    incomplete,
     touchedDates: [...touchedDates].sort(),
   };
 }
@@ -491,6 +541,7 @@ export async function skipOfflineCursors(opts = {}) {
     }
     const maxRowid = await readMaxStepRowid(item.dbPath);
     state.cursors[item.dbKey] = {
+      ...prev,
       last_rowid: Math.max(prev?.last_rowid || 0, maxRowid),
       ...snap,
     };

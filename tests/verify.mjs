@@ -34,7 +34,7 @@ import {
   maybeSpawnQuotaCollector,
   parseQuotaOutput,
 } from '../scripts/quota.mjs';
-import { createConvDb, insertStep, makeStepMetadataBlob, setOAuthUser } from './fixtures.mjs';
+import { createConvDb, insertGenMetadata, insertStep, makeStepMetadataBlob, setOAuthUser } from './fixtures.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -216,7 +216,7 @@ async function runTests() {
       3,
       makeStepMetadataBlob({
         timestampMs: todayStart + 120_000,
-        modelId: 1532, // gemini-3.8-flash
+        modelId: 1532, // no label in this DB: static fallback, Gemini 4 Neon (High)
         inputTokens: 20000,
         outputTokens: 1000,
         cacheReadTokens: 5000,
@@ -228,10 +228,10 @@ async function runTests() {
     res = await scanAndRecordUsage({ geminiRoot, storageDir, nowMs, env: cleanEnv });
     assert.equal(res.addedRows, 1);
     ledger = loadLedger(storageDir);
-    assert.equal(ledger.days[todayStr]['gemini-3.8-flash'].input_tokens, 20000);
+    assert.equal(ledger.days[todayStr]['gemini-4-neon'].input_tokens, 20000);
     assert.equal(res.state.cursors['antigravity-cli/conv-1.db'].last_rowid, 3);
     // Hourly bucket mirrors the row's real Shanghai hour (todayStart + 2min => hour 00)
-    assert.equal(ledger.hours[todayStr]['00']['gemini-3.8-flash'].input_tokens, 20000);
+    assert.equal(ledger.hours[todayStr]['00']['gemini-4-neon'].input_tokens, 20000);
     assert.equal(ledger.hours[todayStr]['00']['gemini-4-hydrogen'].input_tokens, 10000);
 
     // -------------------------------------------------------------------------
@@ -325,7 +325,7 @@ async function runTests() {
       1,
       makeStepMetadataBlob({
         timestampMs: yesterdayMs,
-        modelId: 1403, // claude-opus-5-5
+        modelId: 1402, // static fallback: Claude Opus 5.5 (High)
         inputTokens: 10000,
         outputTokens: 1000,
         cacheReadTokens: 0,
@@ -782,6 +782,72 @@ async function runTests() {
     assert.equal(migAgain.addedRows, 0, 'Migration runs once');
 
     // -------------------------------------------------------------------------
+    // Scenario 10: Model keys come from Antigravity's labels; old ledgers are re-keyed once
+    // -------------------------------------------------------------------------
+    console.log('Running Scenario 10: Model labels from gen_metadata & re-key migration...');
+    const lblRoot = path.join(tmpRoot, 'gemini-labels');
+    const lblDir = path.join(tmpRoot, 'labels-storage');
+    saveConfig({ FAMILY_GOOGLE_EMAIL: 'nora@gmail.com', BOARD_API_URL: baseUrl, BOARD_SHARED_TOKEN: testToken }, lblDir);
+    setOAuthUser(lblRoot, 'antigravity-cli', 'nora@gmail.com');
+    const lblTs = Math.max(todayStart + 1000, nowMs - 60_000);
+    const lblDate = shanghaiDateFromMs(lblTs);
+    // A v1.2 state: right cutoff policy, but a ledger keyed by the old enum table.
+    fs.writeFileSync(path.join(lblDir, 'state.json'), JSON.stringify({
+      install_cutoff_ms: todayStart, installed_at: new Date(todayStart).toISOString(), cutoff_policy: 'install_time',
+      dirty_dates: [], cursors: {},
+    }));
+    fs.writeFileSync(path.join(lblDir, 'family_ledger.json'), JSON.stringify({
+      days: { [lblDate]: { 'gemini-3.8-flash': st(9999) } }, hours: { [lblDate]: { '00': { 'gemini-3.8-flash': st(9999) } } },
+    }));
+    const lblDbPath = path.join(lblRoot, 'antigravity-cli', 'conversations', 'labels.db');
+    let lblDb = createConvDb(lblDbPath);
+    insertGenMetadata(lblDb, 1, { enumId: 1535, label: 'Gemini 4 Neon (XHigh)', padding: 300_000 });
+    insertGenMetadata(lblDb, 2, { enumId: 1533, label: 'Claude Sonnet 5.5 (Low)' }); // static table says Neon
+    insertGenMetadata(lblDb, 3, { enumId: 1537, label: 'Orchestrator (Neon)' });
+    const lblStep = (idx, modelId, inputTokens) =>
+      insertStep(lblDb, idx, makeStepMetadataBlob({ timestampMs: lblTs, modelId, inputTokens, outputTokens: 0, thoughtTokens: 0 }));
+    lblStep(1, 1535, 1000);
+    lblStep(2, 1533, 2000);
+    lblStep(3, 1537, 3000);
+    lblStep(4, 1999, 4000); // no label, not in the static table
+    lblDb.close();
+    // Hook time budget used up: nothing is lost, the next run carries on.
+    let lblScan = await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv, timeBudgetMs: 1e-6 });
+    assert.equal(lblScan.incomplete, true);
+    assert.equal(lblScan.addedRows, 0);
+    lblScan = await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
+    assert.equal(lblScan.incomplete, false);
+    assert.equal(lblScan.addedRows, 4);
+    let lblDay = loadLedger(lblDir).days[lblDate];
+    assert.deepEqual(Object.keys(lblDay).sort(), ['claude-sonnet-5-5', 'gemini-4-neon', 'model-1999'], 'Old keys dropped, labels used');
+    assert.equal(lblDay['gemini-4-neon'].input_tokens, 4000, 'Neon XHigh and Orchestrator (Neon) are Gemini 4 Neon');
+    assert.equal(lblDay['claude-sonnet-5-5'].input_tokens, 2000, 'The label wins over the static enum table');
+    assert.equal(lblDay['model-1999'].input_tokens, 4000);
+    assert.equal(lblScan.state.model_key_policy, 'labels_v1');
+    assert.ok(lblScan.state.dirty_dates.includes(lblDate), 'Re-keyed date is re-sent');
+    assert.equal(lblScan.state.model_labels['1535'], 'Gemini 4 Neon (XHigh)');
+
+    // Incremental: only new generations are read; labels seen earlier still apply.
+    lblDb = new DatabaseSync(lblDbPath);
+    insertGenMetadata(lblDb, 4, { enumId: 1540, label: 'Gemini 4 Carbon (High)' });
+    lblStep(5, 1540, 500);
+    lblStep(6, 1535, 50);
+    lblDb.close();
+    lblScan = await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
+    assert.equal(lblScan.addedRows, 2, 'Migration runs once');
+    assert.equal(lblScan.state.cursors['antigravity-cli/labels.db'].gen_idx, 4);
+    lblDay = loadLedger(lblDir).days[lblDate];
+    assert.equal(lblDay['gemini-4-carbon'].input_tokens, 500);
+    assert.equal(lblDay['gemini-4-neon'].input_tokens, 4050);
+
+    // A conversation without its own label rows uses labels learned from the others.
+    const lblDb2 = createConvDb(path.join(lblRoot, 'antigravity-cli', 'conversations', 'labels-2.db'));
+    insertStep(lblDb2, 1, makeStepMetadataBlob({ timestampMs: lblTs, modelId: 1540, inputTokens: 70, outputTokens: 0, thoughtTokens: 0 }));
+    lblDb2.close();
+    await scanAndRecordUsage({ geminiRoot: lblRoot, storageDir: lblDir, nowMs, env: cleanEnv });
+    assert.equal(loadLedger(lblDir).days[lblDate]['gemini-4-carbon'].input_tokens, 570);
+
+    // -------------------------------------------------------------------------
     // Bonus: Verify Stop Hook script contract (exit 0 + stdout `{}`)
     // -------------------------------------------------------------------------
     console.log(`Running Stop hook contract verification${PKG_DIR ? ' (release package)' : ''}...`);
@@ -822,7 +888,7 @@ async function runTests() {
     }
     assert.equal(hookQuota, 'ok', 'Hook spawned the detached quota collector');
 
-    console.log('\nALL 9 SCENARIOS + HOOK CONTRACT PASSED!');
+    console.log('\nALL 10 SCENARIOS + HOOK CONTRACT PASSED!');
   } finally {
     serverProc.kill('SIGTERM');
     fs.rmSync(tmpRoot, { recursive: true, force: true });

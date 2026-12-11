@@ -69,8 +69,42 @@ export function createConvDb(dbPath) {
       metadata BLOB,
       PRIMARY KEY (idx)
     );
+    CREATE TABLE IF NOT EXISTS gen_metadata (
+      idx INTEGER,
+      data BLOB,
+      size INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (idx)
+    );
   `);
   return db;
+}
+
+/**
+ * A `gen_metadata` blob shaped like Antigravity's: field 1 is the model info (enum, a large
+ * request/response part, `field 20` key/value entries including `model_enum`, `field 21` label).
+ * Placeholder enum N is `MODEL_PLACEHOLDER_M<N-1000>`.
+ */
+export function makeGenMetadataBlob({ enumId, label, padding = 2000 }) {
+  const kv = (k, v) => encodeFieldBytes(20, Buffer.concat([encodeFieldBytes(1, Buffer.from(k)), encodeFieldBytes(2, Buffer.from(v))]));
+  const info = Buffer.concat([
+    encodeFieldVarint(3, enumId),
+    encodeFieldBytes(9, Buffer.alloc(padding, 0x61)),
+    encodeFieldBytes(19, Buffer.from('some-config-id')),
+    kv('used_claude', 'false'),
+    kv('model_enum', `MODEL_PLACEHOLDER_M${enumId - 1000}`),
+    kv('trajectory_id', '3a803e34-de19-4836-b48d-4bf46fcc2ea1'),
+    encodeFieldBytes(21, Buffer.from(label)),
+  ]);
+  return Buffer.concat([
+    encodeFieldBytes(2, Buffer.from([8, 1])),
+    encodeFieldBytes(4, Buffer.from('cde74b8b-e857-442e-b825-2f2d2bf09ee6')),
+    encodeFieldBytes(1, info),
+  ]);
+}
+
+export function insertGenMetadata(db, idx, { enumId, label, padding }) {
+  const blob = makeGenMetadataBlob({ enumId, label, padding });
+  db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(idx, blob, blob.length);
 }
 
 export function insertStep(db, idx, metaBlob) {
