@@ -33,104 +33,23 @@ import {
   maybeSpawnQuotaCollector,
   parseQuotaOutput,
 } from '../scripts/quota.mjs';
+import { createConvDb, insertStep, makeStepMetadataBlob, setOAuthUser } from './fixtures.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const SERVER_DIR = path.resolve(PLUGIN_ROOT, '..', 'agy-family-usage-server');
-
-// Minimal Protobuf encoder to synthesize realistic `steps.metadata` blobs
-function encodeVarint(num) {
-  let n = BigInt(num);
-  const bytes = [];
-  while (n >= 0x80n) {
-    bytes.push(Number((n & 0x7fn) | 0x80n));
-    n >>= 7n;
+// Set AGY_FAMILY_PKG to a built release package (dist/agy-family-usage, see tools/build.mjs) to run
+// init through its launcher and the Stop hook through its exact hooks.json command (bundle + collector).
+const PKG_DIR = process.env.AGY_FAMILY_PKG ? path.resolve(process.env.AGY_FAMILY_PKG) : null;
+/** [command, args, cwd] for a CLI subcommand: the release package, or the Node.js entry scripts. */
+function cliCommand(subcommand, args = []) {
+  if (PKG_DIR && subcommand === 'hook') {
+    const hooks = JSON.parse(fs.readFileSync(path.join(PKG_DIR, 'hooks.json'), 'utf8'));
+    return ['sh', ['-c', hooks['agy-family-usage'].Stop[0].command], PKG_DIR];
   }
-  bytes.push(Number(n));
-  return Buffer.from(bytes);
-}
-
-function encodeFieldVarint(fieldNum, val) {
-  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(val)]);
-}
-
-function encodeFieldBytes(fieldNum, buf) {
-  return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(buf.length), buf]);
-}
-
-function makeStepMetadataBlob({
-  timestampMs,
-  modelId = 1525,
-  inputTokens = 1000,
-  outputTokens = 200,
-  cacheReadTokens = 0,
-  thoughtTokens = 100,
-  apiProvider = 24,
-}) {
-  const sec = Math.floor(timestampMs / 1000);
-  const nanos = (timestampMs % 1000) * 1_000_000;
-  const tsMsg = Buffer.concat([encodeFieldVarint(1, sec), encodeFieldVarint(2, nanos)]);
-  const totalOut = outputTokens + thoughtTokens;
-  const usageParts = [
-    encodeFieldVarint(1, modelId),
-    encodeFieldVarint(2, inputTokens),
-    encodeFieldVarint(3, totalOut),
-  ];
-  if (cacheReadTokens > 0) usageParts.push(encodeFieldVarint(5, cacheReadTokens));
-  usageParts.push(encodeFieldVarint(6, apiProvider));
-  if (thoughtTokens > 0) usageParts.push(encodeFieldVarint(9, thoughtTokens));
-  usageParts.push(encodeFieldVarint(10, outputTokens));
-
-  const usageMsg = Buffer.concat(usageParts);
-  return Buffer.concat([
-    encodeFieldBytes(1, tsMsg),
-    encodeFieldBytes(9, usageMsg),
-    encodeFieldVarint(11, modelId),
-  ]);
-}
-
-function createConvDb(dbPath) {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS steps (
-      idx INTEGER,
-      step_type INTEGER NOT NULL DEFAULT 0,
-      status INTEGER NOT NULL DEFAULT 0,
-      metadata BLOB,
-      PRIMARY KEY (idx)
-    );
-  `);
-  return db;
-}
-
-function insertStep(db, idx, metaBlob) {
-  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, 15, 3, ?)').run(
-    idx,
-    metaBlob
-  );
-  // Touch mtime slightly so filesystem snapshots detect updates even inside fast tests
-}
-
-function setOAuthUser(geminiRoot, clientDir, email, methodId = 'oauth-personal', authMethod = 'consumer') {
-  const cdir = path.join(geminiRoot, clientDir);
-  fs.mkdirSync(path.join(cdir, 'cache'), { recursive: true });
-  fs.writeFileSync(
-    path.join(cdir, 'cache', 'acp-auth-state.json'),
-    JSON.stringify({ methodId })
-  );
-  const tokenFile =
-    clientDir === 'antigravity-cli'
-      ? path.join(cdir, 'antigravity-oauth-token')
-      : path.join(geminiRoot, 'jetski-standalone-oauth-token');
-  if (email) {
-    fs.writeFileSync(
-      tokenFile,
-      JSON.stringify({ token: 'fake-never-read-secret', auth_method: authMethod, id_token_email: email })
-    );
-  } else if (fs.existsSync(tokenFile)) {
-    fs.unlinkSync(tokenFile);
-  }
+  if (PKG_DIR) return ['sh', [path.join(PKG_DIR, 'bin', 'agy-family-usage'), subcommand, ...args]];
+  const script = subcommand === 'hook' ? 'on-stop.mjs' : 'manage.mjs';
+  return [process.execPath, [path.join(PLUGIN_ROOT, 'scripts', script), ...(subcommand === 'hook' ? [] : [subcommand]), ...args]];
 }
 
 // Fake `agy` CLI: logs the "active" account like the real CLI and prints
@@ -767,8 +686,8 @@ async function runTests() {
     };
     const runInit = (...extra) => {
       try {
-        return { code: 0, out: execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'manage.mjs'), 'init',
-          '--url', baseUrl, '--token', testToken, ...extra], { env: initEnv, encoding: 'utf8', stdio: 'pipe' }) };
+        const [cmd, cmdArgs] = cliCommand('init', ['--url', baseUrl, '--token', testToken, ...extra]);
+        return { code: 0, out: execFileSync(cmd, cmdArgs, { env: initEnv, encoding: 'utf8', stdio: 'pipe' }) };
       } catch (e) {
         return { code: e.status, out: `${e.stdout}${e.stderr}` };
       }
@@ -852,8 +771,19 @@ async function runTests() {
     // -------------------------------------------------------------------------
     // Bonus: Verify Stop Hook script contract (exit 0 + stdout `{}`)
     // -------------------------------------------------------------------------
-    console.log('Running Stop hook contract verification...');
-    const hookOut = execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'on-stop.mjs')], {
+    console.log(`Running Stop hook contract verification${PKG_DIR ? ' (release package)' : ''}...`);
+    // A fresh family row must be read (SQLite driver of the runtime under test) and credited by the hook,
+    // and a due quota snapshot must be collected by the detached collector it spawns.
+    const hookRowTs = Math.max(todayStart + 1000, nowMs - 1000);
+    const ledgerBefore = loadLedger(storageDir).days[todayStr]?.['gemini-4-hydrogen']?.input_tokens || 0;
+    const hookDb = new DatabaseSync(cliDbPath);
+    insertStep(hookDb, 100, makeStepMetadataBlob({ timestampMs: hookRowTs, modelId: 1525, inputTokens: 4321, outputTokens: 10 }));
+    hookDb.close();
+    const quotaStatePath = path.join(storageDir, 'quota_state.json');
+    fs.writeFileSync(quotaStatePath, JSON.stringify({ last_attempt_ms: 0, last_result: 'reset-for-hook-test' }));
+    const [hookCmd, hookArgs, hookCwd] = cliCommand('hook');
+    const hookOut = execFileSync(hookCmd, hookArgs, {
+      cwd: hookCwd,
       input: JSON.stringify({
         conversationId: 'test-conv',
         transcriptPath: path.join(geminiRoot, 'antigravity-cli', 'brain', 'test', 'transcript.jsonl'),
@@ -864,11 +794,20 @@ async function runTests() {
         AGY_FAMILY_GEMINI_ROOT: geminiRoot,
         AGY_FAMILY_USAGE_HOME: storageDir,
         AGY_FAMILY_AGY_BIN: path.join(tmpRoot, 'fake-agy.mjs'),
+        FAKE_AGY_EMAIL: 'family.alice@gmail.com',
       },
       encoding: 'utf8',
       timeout: 5000,
     });
     assert.deepEqual(JSON.parse(hookOut.trim()), {});
+    const ledgerAfter = loadLedger(storageDir).days[todayStr]['gemini-4-hydrogen'].input_tokens;
+    assert.equal(ledgerAfter - ledgerBefore, 4321, 'Hook read the new row and credited it');
+    let hookQuota = '';
+    for (let i = 0; i < 100 && hookQuota !== 'ok'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      hookQuota = JSON.parse(fs.readFileSync(quotaStatePath, 'utf8')).last_result;
+    }
+    assert.equal(hookQuota, 'ok', 'Hook spawned the detached quota collector');
 
     console.log('\nALL 9 SCENARIOS + HOOK CONTRACT PASSED!');
   } finally {
