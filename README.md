@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Privacy-first usage tracker for a shared Google AI Ultra family group. Works with **Antigravity Desktop**, **Antigravity IDE**, and the **`agy` CLI** on macOS / Windows / Linux, and reports to a self-hosted leaderboard.
+Privacy-first usage tracker for a shared Google AI Ultra family group. Works with **Antigravity Desktop**, **Antigravity IDE**, and the **`agy` CLI** on macOS / Windows / Linux, and reports to a self-hosted leaderboard ([agy-family-usage-server](https://github.com/sprooc/agy-family-usage-server)).
 
 ## Features
 
@@ -54,7 +54,7 @@ sh bin/agy-family-usage init --url "https://<board-host>/agy-board" --token "<gr
 # Windows: .\bin\agy-family-usage.cmd init --url ... --token ...
 ```
 
-Get the board URL and token from whoever runs the board for your group.
+Get the board URL and token from whoever runs the board for your group. To run one yourself, see [agy-family-usage-server](https://github.com/sprooc/agy-family-usage-server).
 
 `init` reads the account that is currently logged in and uses it as the family account. No email or nickname is needed. The board shows the part of that email before `@`. The full email stays on your machine.
 
@@ -193,6 +193,6 @@ GitHub Actions (`.github/workflows/build.yml`) builds the package and smoke-test
 ## Tests
 
 ```bash
-node tests/verify.mjs   # needs Python 3 and the board server checked out next to this repo
+node tests/verify.mjs   # needs Python 3 and agy-family-usage-server cloned next to this repo
 AGY_FAMILY_PKG=dist/agy-family-usage node tests/verify.mjs   # same, through the built package
 ```

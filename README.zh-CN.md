@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-面向 Google AI Ultra 家庭组拼车的用量统计插件，注重隐私保护。支持 **Antigravity 桌面端**、**Antigravity IDE** 与 **`agy` CLI**，可在 macOS / Windows / Linux 上运行，用量数据上报到群主自建的排行榜服务。
+面向 Google AI Ultra 家庭组拼车的用量统计插件，注重隐私保护。支持 **Antigravity 桌面端**、**Antigravity IDE** 与 **`agy` CLI**，可在 macOS / Windows / Linux 上运行，用量数据上报到群主自建的排行榜服务（[agy-family-usage-server](https://github.com/sprooc/agy-family-usage-server)）。
 
 ## 功能
 
@@ -54,7 +54,7 @@ sh bin/agy-family-usage init --url "https://<看板域名>/agy-board" --token "�
 # Windows：.\bin\agy-family-usage.cmd init --url ... --token ...
 ```
 
-看板地址和口令向搭建看板的群主索取。
+看板地址和口令向搭建看板的群主索取。想自己搭建，见 [agy-family-usage-server](https://github.com/sprooc/agy-family-usage-server)。
 
 `init` 会读取当前登录的账号，作为家庭组账号，不需要填写邮箱或昵称。看板上显示邮箱 `@` 前面的部分，完整邮箱只保存在本机。
 
@@ -152,6 +152,6 @@ GitHub Actions（`.github/workflows/build.yml`）每次推送都会打包，并�
 ## 测试
 
 ```bash
-node tests/verify.mjs   # 需要 Python 3，以及放在本仓库同级目录下的看板服务端代码
+node tests/verify.mjs   # 需要 Python 3，以及克隆到本仓库同级目录下的 agy-family-usage-server
 AGY_FAMILY_PKG=dist/agy-family-usage node tests/verify.mjs   # 同上，但通过打好的发布包运行
 ```
