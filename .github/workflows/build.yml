@@ -14,13 +14,13 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.13
       - name: Bundle and package
         run: bun tools/build.mjs --zip
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: agy-family-usage
           path: dist/agy-family-usage.zip
@@ -35,11 +35,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: agy-family-usage
           path: dist
@@ -56,12 +56,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Check the tag matches plugin.json
         run: |
           version=$(node -p "require('./plugin.json').version")
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME != plugin.json v$version"; exit 1; }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: agy-family-usage
           path: dist
