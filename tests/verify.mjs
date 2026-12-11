@@ -7,12 +7,13 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import {
   MAX_DATES_PER_REQUEST,
@@ -653,7 +654,12 @@ async function runTests() {
       AGY_FAMILY_GEMINI_ROOT: geminiRoot,
       AGY_FAMILY_USAGE_HOME: storageDir,
     };
-    const spawnAt = nowMs + 20 * 60_000;
+    const spawnAt = nowMs + 30 * 60_000;
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt - 1 }), false, '30-minute hook cooldown');
+    saveConfig({ QUOTA_SCHEDULED: true }, storageDir);
+    saveConfig({ MEMBER_NICKNAME: 'Alice' }, storageDir);
+    assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt }), false, 'Scheduler mode suppresses the hook collector');
+    saveConfig({ QUOTA_SCHEDULED: false }, storageDir);
     assert.equal(maybeSpawnQuotaCollector({ storageDir, env: { ...spawnEnv, AGY_FAMILY_QUOTA_CHILD: '1' }, nowMs: spawnAt }), false, 'Never spawns from inside a collector');
     assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt }), true);
     assert.equal(maybeSpawnQuotaCollector({ storageDir, env: spawnEnv, nowMs: spawnAt + 60_000 }), false, 'Throttled');
@@ -663,6 +669,13 @@ async function runTests() {
       spawnedResult = loadQuotaState(storageDir).last_result;
     }
     assert.equal(spawnedResult, 'ok', 'Detached collector uploaded a snapshot');
+    saveConfig({ QUOTA_SCHEDULED: true }, storageDir);
+    const [quotaCmd, quotaArgs, quotaCwd] = cliCommand('quota');
+    const scheduled = await promisify(execFile)(quotaCmd, quotaArgs, {
+      cwd: quotaCwd, env: spawnEnv, timeout: 10_000,
+    });
+    assert.match(scheduled.stdout, /Uploaded quota snapshot:/, 'Scheduler can upload without a Stop hook');
+    saveConfig({ QUOTA_SCHEDULED: false }, storageDir);
 
     // -------------------------------------------------------------------------
     // Scenario 8: `init` detects the logged-in account (no nickname / email flags)

@@ -126,6 +126,8 @@ export function loadConfig(storageDir = getStorageDir()) {
     // Background weekly/5h quota snapshots via `agy usage --json`. Off by default:
     // the quota is shared by the whole family group, so one opted-in member is enough.
     QUOTA_TRACKING: cfg.QUOTA_TRACKING === true,
+    // An external scheduler runs the quota command instead of the Stop hook.
+    QUOTA_SCHEDULED: cfg.QUOTA_SCHEDULED === true,
     // Optional explicit path to the `agy` executable for quota snapshots.
     AGY_BIN: String(cfg.AGY_BIN || '').trim(),
   };
@@ -139,6 +141,7 @@ export function saveConfig(newCfg, storageDir = getStorageDir()) {
     BOARD_API_URL: String(newCfg.BOARD_API_URL ?? existing.BOARD_API_URL ?? '').replace(/\/+$/, ''),
     BOARD_SHARED_TOKEN: newCfg.BOARD_SHARED_TOKEN ?? existing.BOARD_SHARED_TOKEN ?? '',
     QUOTA_TRACKING: (newCfg.QUOTA_TRACKING ?? existing.QUOTA_TRACKING) === true,
+    QUOTA_SCHEDULED: (newCfg.QUOTA_SCHEDULED ?? existing.QUOTA_SCHEDULED) === true,
     AGY_BIN: newCfg.AGY_BIN ?? existing.AGY_BIN ?? '',
   };
   writeJsonAtomic(path.join(storageDir, 'config.json'), merged);

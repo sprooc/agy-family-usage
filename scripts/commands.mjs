@@ -194,6 +194,7 @@ async function cmdQuota() {
     } else if (res.reason === 'agy_not_found') {
       console.log('  `agy` was not found on PATH. Set it with: init --agy-bin <path-to-agy>');
     }
+    if (res.reason !== 'disabled') process.exitCode = 1;
     return;
   }
   console.log('Uploaded quota snapshot:');
@@ -313,9 +314,12 @@ async function cmdStatus() {
     state.last_sync_at_ms ? new Date(state.last_sync_at_ms).toISOString() : '(never)'
   );
   const qs = loadQuotaState(storageDir);
+  const quotaSource = config.QUOTA_SCHEDULED ? 'external scheduler' : 'Stop hook';
   console.log(
     'Quota Tracking :',
-    config.QUOTA_TRACKING ? 'on' : 'off (set "QUOTA_TRACKING": true in config.json to enable)',
+    config.QUOTA_TRACKING
+      ? `on (${quotaSource})`
+      : 'off (set "QUOTA_TRACKING": true in config.json to enable)',
     qs.last_attempt_ms
       ? `(last attempt ${new Date(qs.last_attempt_ms).toISOString()}: ${qs.last_result || '-'})`
       : '(no attempt yet)'

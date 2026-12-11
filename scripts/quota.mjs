@@ -29,7 +29,7 @@ import {
   loadConfig,
 } from './engine.mjs';
 
-export const QUOTA_INTERVAL_MS = 15 * 60 * 1000;
+export const QUOTA_INTERVAL_MS = 30 * 60 * 1000;
 const AGY_TIMEOUT_MS = 60 * 1000;
 const NOT_FOUND_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const HTTP_TIMEOUT_MS = 5000;
@@ -334,6 +334,7 @@ export function maybeSpawnQuotaCollector(opts = {}) {
   const storageDir = opts.storageDir || getStorageDir();
   if (env[CHILD_ENV_FLAG]) return false;
   const config = loadConfig(storageDir);
+  if (config.QUOTA_SCHEDULED) return false;
   if (!config.QUOTA_TRACKING || !config.MEMBER_NAME || !config.BOARD_API_URL || !config.BOARD_SHARED_TOKEN) return false;
   if (!config.FAMILY_GOOGLE_EMAIL || hasApiKeyEnv(env)) return false;
 
