@@ -130,7 +130,7 @@ Everything is stored locally in `~/.gemini/agy-family-usage/`. You can always se
       }
     }
   ],
-  "client_version": "1.1.0",
+  "client_version": "1.1.1",
   "updated_at": "2026-12-10T10:30:00.000Z"
 }
 ```
@@ -151,7 +151,7 @@ Everything is stored locally in `~/.gemini/agy-family-usage/`. You can always se
       ]
     }
   ],
-  "client_version": "1.1.0"
+  "client_version": "1.1.1"
 }
 ```
 

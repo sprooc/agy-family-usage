@@ -17,7 +17,7 @@ import { estimateUsd, resolveModelKey } from './pricing.mjs';
 import { parseStepMetadata } from './protobuf.mjs';
 import { readMaxStepRowid, readStepsAfterRowid } from './sqlite-reader.mjs';
 
-export const CLIENT_VERSION = '1.1.0';
+export const CLIENT_VERSION = '1.1.1';
 export const CLIENT_DIR_NAMES = ['antigravity-cli', 'antigravity', 'antigravity-ide'];
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
